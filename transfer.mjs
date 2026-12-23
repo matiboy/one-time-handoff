@@ -1,0 +1,229 @@
+import { createServer } from "node:http";
+import {
+  constants,
+  createDecipheriv,
+  generateKeyPairSync,
+  privateDecrypt,
+  randomBytes,
+  randomInt,
+  timingSafeEqual,
+} from "node:crypto";
+import {
+  closeSync,
+  fsyncSync,
+  openSync,
+  linkSync,
+  unlinkSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+
+const page = readFileSync(new URL("./page.html", import.meta.url), "utf8");
+const same = (a, b) =>
+  typeof a === "string" &&
+  Buffer.byteLength(a) === b.length &&
+  timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+export function destinations(labels) {
+  if (!labels.length || labels.length > 10)
+    throw Error("Provide 1 to 10 labels.");
+  const names = labels.map((label) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}$/.test(label))
+      throw Error(
+        "Use short descriptive labels with letters, digits, spaces, dots, parentheses, +, - or _.",
+      );
+    return label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/-$/, "");
+  });
+  if (new Set(names).size !== names.length)
+    throw Error("Each label needs a distinct filename.");
+  return names;
+}
+
+export function createTransfer({
+  dir,
+  labels,
+  expires,
+  recipient,
+  onSave = () => {},
+  onEnd = () => {},
+}) {
+  const paths = destinations(labels);
+  const base = "/" + randomBytes(16).toString("hex") + "/";
+  const pins = new Set();
+  const slots = labels.map((label, i) => {
+    let pin;
+    do {
+      pin = String(randomInt(1000, 10000));
+    } while (pins.has(pin));
+    pins.add(pin);
+    return {
+      label,
+      pin,
+      file: join(dir, paths[i]),
+      saved: false,
+      ticket: randomBytes(32).toString("hex"),
+    };
+  });
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+    modulusLength: 3072,
+  });
+  const key = publicKey.export({ format: "jwk" });
+  let failures = 0,
+    origin,
+    closed = false;
+  const snapshot = () => ({
+    url: origin && origin + base,
+    expires,
+    locked: failures >= 5,
+    slots: slots.map(({ label, file, pin, saved }) => ({
+      label,
+      file,
+      saved,
+      pin: saved ? undefined : pin,
+    })),
+  });
+  const server = createServer(
+    { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
+    async (req, res) => {
+      const nonce = randomBytes(18).toString("base64");
+      const reply = (code, body = "", type = "text/plain") => {
+        res.writeHead(code, {
+          "Content-Type": type + "; charset=utf-8",
+          "Cache-Control": "no-store, private, max-age=0",
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
+          "X-Robots-Tag": "noindex, nofollow, noarchive",
+          "Content-Security-Policy":
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-" +
+            nonce +
+            "'; style-src 'nonce-" +
+            nonce +
+            "'",
+          "X-Frame-Options": "DENY",
+          Connection: "close",
+        });
+        res.end(body);
+      };
+      const json = (body) =>
+        reply(200, JSON.stringify(body), "application/json");
+      try {
+        if (closed || Date.now() >= expires) return reply(410);
+        if (!origin || new URL(origin).host !== req.headers.host)
+          return reply(404);
+        if (req.url === base && req.method === "GET")
+          return reply(200, page.replaceAll("CSPNONCE", nonce), "text/html");
+        if (
+          req.method !== "POST" ||
+          ![base + "unlock", base + "send"].includes(req.url)
+        )
+          return reply(404);
+        if (
+          req.headers.origin !== origin ||
+          req.headers["content-type"] !== "application/json"
+        )
+          return reply(403);
+        const send = req.url === base + "send";
+        const slot =
+          send && slots.find((s) => same(req.headers["x-upload"], s.ticket));
+        if (send && !slot) return reply(403);
+        let body = "";
+        for await (const chunk of req) {
+          body += chunk.toString("latin1");
+          if (body.length > (send ? 32768 : 128)) return reply(413);
+        }
+        // Check after the last await. Only one request can claim a slot.
+        if (closed || Date.now() >= expires || slot?.saved) return reply(410);
+        const data = JSON.parse(body);
+        if (!send) {
+          if (failures >= 5) return reply(429);
+          const match = slots.find((s) => !s.saved && same(data.pin, s.pin));
+          if (!match) return reply(++failures >= 5 ? 429 : 403);
+          return json({
+            key,
+            ticket: match.ticket,
+            label: match.label,
+            recipient,
+          });
+        }
+        const raw = privateDecrypt(
+          {
+            key: privateKey,
+            oaepHash: "sha256",
+            padding: constants.RSA_PKCS1_OAEP_PADDING,
+          },
+          Buffer.from(data.wrap, "base64"),
+        );
+        const iv = Buffer.from(data.iv, "base64"),
+          ct = Buffer.from(data.ct, "base64");
+        if (
+          raw.length !== 32 ||
+          iv.length !== 12 ||
+          ct.length <= 16 ||
+          ct.length > 16400
+        )
+          return reply(400);
+        const dec = createDecipheriv("aes-256-gcm", raw, iv);
+        raw.fill(0);
+        dec.setAuthTag(ct.subarray(-16));
+        const secret = Buffer.concat([
+          dec.update(ct.subarray(0, -16)),
+          dec.final(),
+        ]);
+        try {
+          if (!secret.toString("utf8").trim()) return reply(400);
+          // Publish a complete file only. A hard link also refuses to replace an existing destination.
+          const temp = join(
+            dir,
+            "." + randomBytes(12).toString("hex") + ".part",
+          );
+          const fd = openSync(temp, "wx", 0o600);
+          try {
+            try {
+              writeFileSync(fd, secret);
+              fsyncSync(fd);
+            } finally {
+              closeSync(fd);
+            }
+            linkSync(temp, slot.file);
+          } finally {
+            unlinkSync(temp);
+          }
+        } catch {
+          closed = true;
+          reply(500);
+          onEnd();
+          return;
+        } finally {
+          secret.fill(0);
+        }
+        slot.saved = true;
+        closed = slots.every((s) => s.saved);
+        reply(
+          201,
+          JSON.stringify({ saved: true, more: !closed }),
+          "application/json",
+        );
+        try {
+          onSave(slot.label);
+        } finally {
+          if (closed) onEnd();
+        }
+      } catch {
+        if (!res.headersSent) reply(400);
+      }
+    },
+  );
+  server.setTimeout(15000, (s) => s.destroy());
+  return {
+    server,
+    snapshot,
+    activate(url) {
+      if (origin) throw Error("Already active");
+      origin = url;
+    },
+  };
+}

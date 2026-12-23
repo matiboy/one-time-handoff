@@ -1,0 +1,9 @@
+# Deny by default. Only the reviewed sources and documentation can be staged.
+*
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/handoff.mjs
+!/transfer.mjs
+!/page.html
+!/transfer.test.mjs

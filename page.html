@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>One-time transfer</title>
+    <style nonce="CSPNONCE">
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #eff3ee;
+        color: #17342e;
+        display: grid;
+        place-items: center;
+        min-height: 100svh;
+        padding: 18px;
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+      }
+      main {
+        width: min(100%, 460px);
+        background: white;
+        border: 1px solid #d8e2db;
+        border-radius: 20px;
+        padding: clamp(22px, 6vw, 36px);
+        box-shadow: 0 12px 45px #18392a0b;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 700;
+        font-size: 14px;
+        color: #286856;
+      }
+      h1 {
+        font-size: 28px;
+        line-height: 1.2;
+        letter-spacing: -0.8px;
+        margin: 24px 0 10px;
+        overflow-wrap: anywhere;
+      }
+      p {
+        color: #51625e;
+        margin: 0 0 22px;
+      }
+      label {
+        font-size: 14px;
+        font-weight: 600;
+      }
+      input,
+      button {
+        width: 100%;
+        padding: 14px;
+        border-radius: 10px;
+        font: inherit;
+      }
+      input {
+        margin: 6px 0 16px;
+        border: 1px solid #a6b8b1;
+        outline-color: #15694c;
+      }
+      #code {
+        font-size: 24px;
+        letter-spacing: 0.4em;
+        text-align: center;
+      }
+      button {
+        background: #155943;
+        color: white;
+        border: 0;
+        cursor: pointer;
+        font-weight: 650;
+        overflow-wrap: anywhere;
+      }
+      button:disabled {
+        opacity: 0.65;
+      }
+      .secondary {
+        color: #155943;
+        background: none;
+        padding-bottom: 0;
+      }
+      #status {
+        color: #9d3021;
+        font-size: 14px;
+        margin-top: 12px;
+      }
+      #status:empty {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <svg
+          aria-hidden="true"
+          width="21"
+          height="22"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
+          <rect x="4" y="10" width="16" height="12" rx="3" />
+          <path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v3" /></svg
+        >One-time transfer
+      </header>
+      <section id="gate">
+        <h1>Enter your PIN</h1>
+        <p>
+          Your four-digit PIN reveals which secret to send and who will receive
+          it.
+        </p>
+        <form id="access" autocomplete="off">
+          <label for="code">Transfer PIN</label>
+          <input
+            type="password"
+            inputmode="numeric"
+            id="code"
+            autocomplete="one-time-code"
+            minlength="4"
+            maxlength="4"
+            pattern="[0-9]{4}"
+            required
+          />
+          <button>Continue</button>
+        </form>
+      </section>
+      <section id="upload" hidden>
+        <h1 id="label"></h1>
+        <p>
+          Send only this secret to <strong id="recipient"></strong> if you’re
+          authorized to share it. Your browser encrypts the value before
+          sending. The recipient’s computer saves it in a local file.
+        </p>
+        <form id="transfer" autocomplete="off">
+          <label id="prompt" for="value"></label>
+          <input
+            type="password"
+            id="value"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            required
+          />
+          <button>Send once</button>
+        </form>
+        <button type="button" class="secondary" id="back">
+          Use a different PIN
+        </button>
+      </section>
+      <section id="saved" hidden>
+        <h1>Secret delivered</h1>
+        <p id="receipt"></p>
+        <button id="next" hidden>Enter another PIN</button>
+      </section>
+      <div id="status" role="alert"></div>
+    </main>
+    <script nonce="CSPNONCE">
+      const el = (id) => document.getElementById(id),
+        notice = (msg) => (el("status").textContent = msg);
+      const post = (url, payload, extra = {}) =>
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...extra },
+          body: JSON.stringify(payload),
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+        });
+      let token, key;
+      function reset() {
+        token = key = null;
+        notice("");
+        for (const id of ["label", "recipient", "prompt", "receipt"])
+          el(id).textContent = "";
+        el("value").value = el("code").value = "";
+        el("saved").hidden = el("upload").hidden = true;
+        el("gate").hidden = false;
+        el("code").focus();
+      }
+      el("back").onclick = el("next").onclick = reset;
+      el("access").onsubmit = async (e) => {
+        e.preventDefault();
+        notice("");
+        const b = el("access").querySelector("button");
+        if (b.disabled) return;
+        b.disabled = true;
+        try {
+          const pin = el("code").value;
+          el("code").value = "";
+          const r = await post("unlock", { pin });
+          if (!r.ok)
+            return notice(
+              r.status === 429
+                ? "Too many attempts. Contact the recipient."
+                : r.status === 403
+                  ? "Check the PIN and try again."
+                  : "Transfer unavailable.",
+            );
+          const data = await r.json();
+          key = await crypto.subtle.importKey(
+            "jwk",
+            data.key,
+            { name: "RSA-OAEP", hash: "SHA-256" },
+            false,
+            ["encrypt"],
+          );
+          token = data.ticket;
+          el("label").textContent = data.label;
+          el("recipient").textContent = data.recipient;
+          el("prompt").textContent = "Paste the " + data.label;
+          el("gate").hidden = true;
+          el("upload").hidden = false;
+          el("value").focus();
+        } catch {
+          notice(
+            "Could not unlock this transfer. Check the link and your connection.",
+          );
+        } finally {
+          b.disabled = false;
+        }
+      };
+      el("transfer").onsubmit = async (e) => {
+        e.preventDefault();
+        notice("");
+        const b = el("transfer").querySelector("button"),
+          input = el("value");
+        if (b.disabled) return;
+        const bytes = new TextEncoder().encode(input.value);
+        if (!input.value.trim() || bytes.length > 16384)
+          return notice("Enter a non-empty secret up to 16 KiB.");
+        el("back").disabled = b.disabled = input.disabled = true;
+        b.textContent = "Sending…";
+        try {
+          const aes = await crypto.subtle.generateKey(
+            { name: "AES-GCM", length: 256 },
+            true,
+            ["encrypt"],
+          );
+          const iv = crypto.getRandomValues(new Uint8Array(12)),
+            to64 = (v) => btoa(String.fromCharCode(...new Uint8Array(v)));
+          const ct = await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv },
+            aes,
+            bytes,
+          );
+          bytes.fill(0);
+          const wrap = await crypto.subtle.encrypt(
+            { name: "RSA-OAEP" },
+            key,
+            await crypto.subtle.exportKey("raw", aes),
+          );
+          input.value = "";
+          const r = await post(
+            "send",
+            { iv: to64(iv), ct: to64(ct), wrap: to64(wrap) },
+            { "X-Upload": token },
+          );
+          if (r.status !== 201) throw Error();
+          const result = await r.json();
+          if (!result.saved) throw Error();
+          token = key = null;
+          el("upload").hidden = true;
+          el("saved").hidden = false;
+          el("receipt").textContent =
+            el("label").textContent +
+            " was saved on the recipient’s computer. This PIN is now closed.";
+          el("next").hidden = !result.more;
+        } catch {
+          notice(
+            "Delivery was not confirmed. Check with the recipient before retrying.",
+          );
+        } finally {
+          el("back").disabled = b.disabled = input.disabled = false;
+          b.textContent = "Send once";
+        }
+      };
+      window.addEventListener("pagehide", reset);
+    </script>
+  </body>
+</html>
