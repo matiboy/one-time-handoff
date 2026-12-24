@@ -103,3 +103,24 @@ only on the wire for outbound.
 
 Exact wording of page copy and notifications; internal code structure
 (keep the no-dependency, small-file style).
+
+## Addendum (2026-12-24): one folder per transfer, OS sandbox, shred on delivery
+
+**Why.** `send`/`send-file` could serve any file the user owns. An agent that has been tricked while preparing a transfer could hand out `~/.ssh/*` or a `.env` behind a harmless label. Several parallel transfers could also read each other's files. Decided with Mat: keep throwaway servers (one per transfer, dying when done), and confine each one to a single folder that the operating system enforces.
+
+**Transfer folders.** Each transfer works in one folder under `~/.local/state/one-time-handoff/`:
+- Outbound: `outbox/NAME/`. The operator creates it and puts the files in it, for example with `nvsecret ~/.local/state/one-time-handoff/outbox/NAME/users.json`. `start send|send-file --from NAME "Label=users.json"` takes bare file names only. A slash, a `..` or a leading dot is refused. NAME must match `^[a-z0-9][a-z0-9-]{0,39}$`. `--from` is required for outbound modes and refused for inbound modes.
+- Inbound: `ID/`, as today, but `start` creates it before the launch.
+
+**Sandbox.** The transient unit gets:
+- `ProtectHome=tmpfs`, `ProtectSystem=strict`, `PrivateTmp=yes` and `PrivateDevices=yes`.
+- `BindPaths` for the transfer folder and for a per-transfer runtime folder `$XDG_RUNTIME_DIR/handoff/ID/`, which holds the status socket.
+- `BindReadOnlyPaths` for the repository directory and for the resolved install folders of `node` and `cloudflared`.
+
+Nothing else from `$HOME` or `$XDG_RUNTIME_DIR` is visible. In particular, the session D-Bus, the ssh-agent and the keyring are not. Verified on the Bee on 2026-12-24: a user unit configured this way sees its bound folder, while a sibling folder, `$HOME` and `~/.ssh` do not exist inside it. cloudflared gets `HOME=/tmp`, which is private.
+
+**Notifications.** These move out of the sandbox, because `notify-send` needs the session bus, and the bus would expose the keyring. A companion unit, `handoff-ID-notify.service`, runs without the sandbox and with `BindsTo=` the main unit, so it ends when the main unit ends. It reads one JSON line per event from a FIFO in the runtime folder and calls `notify-send` with fixed titles. Labels and paths are passed as arguments; no shell is involved. Lines that are malformed or oversized are ignored.
+
+**Shred on delivery.** When an outbound value has been delivered, the server shreds its source file: it overwrites the bytes, fsyncs and unlinks. Undelivered sources are kept so that a new transfer can be started. When the transfer ends, an empty `outbox/NAME/` is removed. The docs keep the note that SSDs and copy-on-write filesystems can still hold earlier copies.
+
+**Remaining risk, stated in the docs.** Whoever fills the folder decides what goes out. The sandbox stops a transfer reaching beyond its own folder, but it cannot judge whether the folder's contents should be sent. Do not share a link whose file names you don't recognise.
