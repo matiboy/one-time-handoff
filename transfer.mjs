@@ -1,8 +1,12 @@
 import { createServer } from "node:http";
 import {
   constants,
+  createCipheriv,
   createDecipheriv,
+  createPublicKey,
+  diffieHellman,
   generateKeyPairSync,
+  hkdfSync,
   privateDecrypt,
   randomBytes,
   randomInt,
@@ -151,25 +155,63 @@ export function createTransfer({
         )
           return reply(403);
         const send = req.url === base + "send";
+        if (send && out) return reply(404);
         const slot =
           send && slots.find((s) => same(req.headers["x-upload"], s.ticket));
         if (send && !slot) return reply(403);
         let body = "";
         for await (const chunk of req) {
           body += chunk.toString("latin1");
-          if (body.length > (send ? 32768 : 128)) return reply(413);
+          if (body.length > (send ? 32768 : 1024)) return reply(413);
         }
         // Check after the last await. Only one request can claim a slot.
         if (closed || Date.now() >= expires || slot?.saved) return reply(410);
         const data = JSON.parse(body);
         if (!send) {
-          if (failures >= 5) return reply(429);
           const match = slots.find((s) => !s.saved && same(data.pin, s.pin));
           if (!match) {
             if (++failures < 5) return reply(403);
             closed = true;
             reply(429);
             onEnd("locked");
+            return;
+          }
+          if (out) {
+            let peer;
+            try {
+              peer = createPublicKey({ key: data.pub, format: "jwk" });
+              if (peer.asymmetricKeyDetails?.namedCurve !== "prime256v1")
+                return reply(400);
+            } catch {
+              return reply(400);
+            }
+            // No await from here to the reply: one request wins the slot.
+            match.saved = true;
+            const eph = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+            const shared = diffieHellman({ privateKey: eph.privateKey, publicKey: peer });
+            const aes = Buffer.from(
+              hkdfSync("sha256", shared, Buffer.alloc(32), "one-time-handoff v1", 32),
+            );
+            const iv = randomBytes(12);
+            const cipher = createCipheriv("aes-256-gcm", aes, iv);
+            const ct = Buffer.concat([cipher.update(match.data), cipher.final(), cipher.getAuthTag()]);
+            shared.fill(0);
+            aes.fill(0);
+            match.data.fill(0);
+            closed = slots.every((s) => s.saved);
+            json({
+              label: match.label,
+              sender: recipient,
+              epk: eph.publicKey.export({ format: "jwk" }),
+              iv: iv.toString("base64"),
+              ct: ct.toString("base64"),
+              ...(mode === "send-file" ? { name: match.name } : {}),
+            });
+            try {
+              onSave(match.label, mode);
+            } finally {
+              if (closed) onEnd("done");
+            }
             return;
           }
           return json({

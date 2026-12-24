@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTransfer, destinations, parseItems } from "./transfer.mjs";
@@ -44,8 +45,9 @@ async function setup(
       body: JSON.stringify(body),
     });
   const unlock = (pin) => post("unlock", { pin });
+  const unlock2 = (pin, pub) => post("unlock", { pin, pub });
   const send = (ticket, body) => post("send", body, { "X-Upload": ticket });
-  return { snapshot, url, slots, origin, post, unlock, send, events, dir };
+  return { snapshot, url, slots, origin, post, unlock, unlock2, send, events, dir, flow };
 }
 
 // Exercise the browser's Web Crypto primitives against the real HTTP handler.
@@ -215,4 +217,95 @@ test("parseItems enforces mode shapes", () => {
 test("PIN length follows direction", async (t) => {
   const { slots } = await setup(t, { mode: "send", items: [{ label: "S", data: Buffer.from("x"), name: "s" }] });
   assert.match(slots[0].pin, /^\d{6}$/);
+});
+
+async function browserKey() {
+  const { publicKey, privateKey } = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  return { pub: await crypto.subtle.exportKey("jwk", publicKey), priv: privateKey };
+}
+
+async function openBytes(res, priv) {
+  const { subtle } = crypto;
+  const epk = await subtle.importKey("jwk", res.epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const bits = await subtle.deriveBits({ name: "ECDH", public: epk }, priv, 256);
+  const hk = await subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+  const aes = await subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: new TextEncoder().encode("one-time-handoff v1") },
+    hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const iv = Buffer.from(res.iv, "base64");
+  return Buffer.from(await subtle.decrypt({ name: "AES-GCM", iv }, aes, Buffer.from(res.ct, "base64")));
+}
+const open = async (res, priv) => (await openBytes(res, priv)).toString("utf8");
+
+test("outbound secret is delivered once, encrypted, then the PIN closes", async (t) => {
+  const data = Buffer.from("dummy-outbound-λ");
+  const { slots: [s], unlock2, events } = await setup(t, { mode: "send", items: [{ label: "Out", data, name: "out.txt" }] });
+  const { pub, priv } = await browserKey();
+  const res = await unlock2(s.pin, pub);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.label, "Out");
+  assert.equal(body.sender, "Test Recipient");
+  assert.equal(body.name, undefined);
+  assert(!Buffer.from(body.ct, "base64").includes(Buffer.from("dummy-outbound")));
+  assert.equal(await open(body, priv), "dummy-outbound-λ");
+  assert.equal((await unlock2(s.pin, pub)).status, 410);
+  assert.deepEqual(events, ["Out", "done"]);
+  assert(data.every((b) => b === 0));
+});
+
+test("bad public key does not consume an outbound PIN or count as a failure", async (t) => {
+  const { slots: [s], unlock2, snapshot } = await setup(t, { mode: "send", items: [{ label: "Out", data: Buffer.from("x"), name: "o" }] });
+  for (let i = 0; i < 6; i++) assert.equal((await unlock2(s.pin, { kty: "EC" })).status, 400);
+  assert.equal((await unlock2(s.pin, undefined)).status, 400);
+  assert.equal(snapshot().locked, false);
+  const { pub } = await browserKey();
+  assert.equal((await unlock2(s.pin, pub)).status, 200);
+});
+
+test("a public key on the wrong curve is rejected", async (t) => {
+  const { slots: [s], unlock2 } = await setup(t, { mode: "send", items: [{ label: "Out", data: Buffer.from("x"), name: "o" }] });
+  const { publicKey } = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits"]);
+  assert.equal((await unlock2(s.pin, await crypto.subtle.exportKey("jwk", publicKey))).status, 400);
+});
+
+test("wrong outbound PINs count toward the lockout", async (t) => {
+  const { slots: [s], unlock2, events } = await setup(t, { mode: "send", items: [{ label: "Out", data: Buffer.from("x"), name: "o" }] });
+  const { pub } = await browserKey();
+  for (let i = 0; i < 5; i++) assert.equal((await unlock2("000000", pub)).status, i === 4 ? 429 : 403);
+  assert.equal((await unlock2(s.pin, pub)).status, 410);
+  assert.deepEqual(events, ["locked"]);
+});
+
+test("concurrent outbound unlocks deliver once", async (t) => {
+  const { slots: [a], unlock2, events } = await setup(t, { mode: "send", items: [
+    { label: "A", data: Buffer.from("aa"), name: "a" }, { label: "B", data: Buffer.from("bb"), name: "b" }] });
+  const { pub } = await browserKey();
+  const rs = await Promise.all([unlock2(a.pin, pub), unlock2(a.pin, pub)]);
+  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 403]);
+  assert.deepEqual(events, ["A"]);
+});
+
+test("send-file returns the base name and decrypts to the exact bytes", async (t) => {
+  const data = randomBytes(300000);
+  const copy = Buffer.from(data);
+  const { slots: [s], unlock2 } = await setup(t, { mode: "send-file", items: [{ label: "File", data, name: "users.json" }] });
+  const { pub, priv } = await browserKey();
+  const body = await (await unlock2(s.pin, pub)).json();
+  assert.equal(body.name, "users.json");
+  assert.deepEqual(await openBytes(body, priv), copy);
+});
+
+test("outbound mode has no upload route", async (t) => {
+  const { post } = await setup(t, { mode: "send", items: [{ label: "Out", data: Buffer.from("x"), name: "o" }] });
+  assert.equal((await post("send", {})).status, 404);
+});
+
+test("snapshot reports mode and wipe zeroes outbound buffers", async (t) => {
+  const data = Buffer.from("secret");
+  const { snapshot, flow } = await setup(t, { mode: "send", items: [{ label: "Out", data, name: "o" }] });
+  assert.equal(snapshot().mode, "send");
+  flow.wipe();
+  assert(data.every((b) => b === 0));
 });
