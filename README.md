@@ -5,19 +5,19 @@ Hand secrets and small files to someone, or receive them, through a temporary li
 | Mode           | Direction | Items                          | PIN      | Cap per item |
 |----------------|-----------|--------------------------------|----------|--------------|
 | `receive`      | inbound   | 1–5 labels                     | 4 digits | 16 KiB       |
-| `send`         | outbound  | 1–5 `Label=path`               | 6 digits | 16 KiB       |
+| `send`         | outbound  | 1–5 `Label=filename`           | 6 digits | 16 KiB       |
 | `receive-file` | inbound   | exactly 1 label                | 4 digits | 1 MiB        |
-| `send-file`    | outbound  | exactly 1 `Label=path`         | 6 digits | 1 MiB        |
+| `send-file`    | outbound  | exactly 1 `Label=filename`     | 6 digits | 1 MiB        |
 
 ## Start a handoff
 
-Run from the checkout as your normal user. The Bee has the required programs. For another host, use Node.js 24 or newer, Git, `which`, a systemd user session, `cloudflared` and `notify-send`. No npm install is needed. A desktop notification daemon is needed for alerts.
+Run from the checkout as your normal user. The Bee has the required programs. For another host, use Node.js 24.2 or newer, Git, `which`, a systemd user session, `cloudflared` and `notify-send`. No npm install is needed. A desktop notification daemon is needed for alerts.
 
 ```sh
 ./handoff.mjs start receive "Example API token" "Example webhook key"
-./handoff.mjs start send "Staging DB password=/path/to/file"
+./handoff.mjs start send --from staging-db "Staging DB password=password.txt"
 ./handoff.mjs start receive-file "Test users fixture"
-./handoff.mjs start send-file "Test users fixture=/path/to/users.json"
+./handoff.mjs start send-file --from fixtures "Test users fixture=users.json"
 ```
 
 The default deadline is 17:00 today in the computer's local timezone. To use another time in the next 24 hours, put `--until` and an ISO timestamp with its UTC offset straight after `start`. For example, this starts a six-hour handoff on Linux.
@@ -32,7 +32,15 @@ The command prints the transfer ID, one private URL and a PIN per label. Inbound
 
 ## Outbound sources
 
-For `send` and `send-file`, each `Label=path` names a local file. The checks run at start, so a mistake fails before a link exists. The path must:
+For `send` and `send-file`, the files go in one outbox folder per transfer, `~/.local/state/one-time-handoff/outbox/NAME/`. NAME is 1 to 40 characters of `a-z`, `0-9` and `-`, starting with a letter or digit. Create the folder and write each file without leaving copies:
+
+```sh
+mkdir -p ~/.local/state/one-time-handoff/outbox/staging-db
+nvsecret ~/.local/state/one-time-handoff/outbox/staging-db/password.txt
+./handoff.mjs start send --from staging-db "Staging DB password=password.txt"
+```
+
+`--from NAME` is required for outbound modes and refused for inbound modes. Each `Label=filename` takes a bare file name inside that folder: a slash, `..` or a leading dot is refused. The outbox folder and its parent must be real folders you own, not symlinks. The checks run at start, so a mistake fails before a link exists. Each file must:
 
 - open without following symlinks
 - not be a FIFO
@@ -41,7 +49,9 @@ For `send` and `send-file`, each `Label=path` names a local file. The checks run
 
 For `send`, the file must be valid UTF-8 text. One trailing newline (`\n` or `\r\n`) is removed. A blank file is refused. The value never appears in a command line.
 
-`start` checks each source, then the service reads it again at launch and keeps that copy in memory. Leave the file unchanged until the link is live. Source files are left untouched. After the recipient has collected them, remove them with `shred -u -- "$path"`. To create one without leaving copies, use `nvsecret <path>`.
+`start` checks each source, then the service reads it again at launch and keeps that copy in memory. Leave the file unchanged until the link is live.
+
+When a value has been delivered, the service shreds its source file: it overwrites the bytes, flushes them to disk and deletes the file. Undelivered files are kept, so you can start a new transfer from the same folder. When the transfer ends, an empty outbox folder is removed; a folder that still holds files stays. SSDs and copy-on-write filesystems can still hold earlier copies.
 
 ## PINs and lockout
 
@@ -62,11 +72,25 @@ Replace `ID` with the 16-character transfer ID. Treat the output of `show` as pr
 
 The server and tunnel stop after the last item, cancellation, a storage error, lockout or expiry. An unexpected tunnel exit ends the transfer. A new run always gets a new ID, URL, PINs and directory.
 
+## Sandbox
+
+Each transfer runs in its own transient systemd user unit, `handoff-ID.service`, which the operating system confines. Inside it, `$HOME` and `$XDG_RUNTIME_DIR` are empty and the system folders are read-only. The unit can see only:
+
+- its own transfer folder, read-write: `outbox/NAME/` for outbound modes, `ID/` for inbound modes;
+- its runtime folder `$XDG_RUNTIME_DIR/handoff/ID/`, read-write, which holds the status socket `status.sock` and the event pipe `events.fifo`;
+- read-only: this checkout, the Node.js install folder and the `cloudflared` binary.
+
+Other transfers' folders, `~/.ssh`, the ssh-agent, the keyring and the session D-Bus are not visible. `/tmp` and `/dev` are private. cloudflared runs with `HOME=/tmp`.
+
+Desktop alerts need the session D-Bus, so they come from a separate unit, `handoff-ID-notify.service`, which runs outside the sandbox. The sandboxed server writes one short JSON line per event to `events.fifo`. The notifier ignores anything it does not recognise and calls `notify-send` with fixed titles, without a shell. It is bound to the main unit and stops with it. It then removes the runtime folder and an empty outbox folder.
+
+Whoever fills the folder decides what goes out. The sandbox stops a transfer reaching beyond its own folder, but it cannot judge whether the folder's contents should be sent. Do not share a link whose file names you don't recognise.
+
 ## Local files and alerts
 
-Each successful transfer triggers a desktop alert with the label. The titles are "Secret received" (`receive`), "File received" (`receive-file`), "Secret collected" (`send`) and "File downloaded" (`send-file`). Lockout shows "Transfer locked".
+Each successful transfer triggers a desktop alert with the label. The titles are "Secret received" (`receive`), "File received" (`receive-file`), "Secret collected" (`send`) and "File downloaded" (`send-file`). Lockout shows "Transfer locked" and a storage error shows "Transfer failed".
 
-Received data stays outside this checkout under `~/.local/state/one-time-handoff/ID/`. A file is named after the label slug. For example, “Example API token” becomes `example-api-token`. In `receive-file` mode the sanitised extension of the uploaded file is appended (1–10 lowercase letters or digits, otherwise none), for example `test-users-fixture.json`. Files are plaintext, mode 600, in an owner-only directory. A secret is saved without an added newline. A `receive` secret must be a single line up to 16 KiB. A `receive-file` upload must not be empty and is limited to 1 MiB. Existing files are never replaced. Files persist after shutdown.
+Received data stays outside this checkout under `~/.local/state/one-time-handoff/ID/`, which `start` creates before the launch. A file is named after the label slug. For example, “Example API token” becomes `example-api-token`. In `receive-file` mode the sanitised extension of the uploaded file is appended (1–10 lowercase letters or digits, otherwise none), for example `test-users-fixture.json`. Files are plaintext, mode 600, in an owner-only directory. A secret is saved without an added newline. A `receive` secret must be a single line up to 16 KiB. A `receive-file` upload must not be empty and is limited to 1 MiB. Existing files are never replaced. Files persist after shutdown.
 
 Pass the file path to the intended command. Avoid showing its contents in a terminal, chat or logs. After use, remove the file with `shred -u -- "$file"`. Storage snapshots, SSDs and copy-on-write filesystems can retain previous data.
 
@@ -78,6 +102,8 @@ Outbound: the browser makes an ephemeral ECDH P-256 key pair and sends the publi
 
 In both directions Cloudflare terminates TLS and sees only ciphertext for the value. It still sees the PIN, the label and the upload authorization. It also sees the `send-file` filename and the `receive-file` extension in cleartext. The client trusts the page delivered over HTTPS through Cloudflare. A compromised page or endpoint, or an active attacker in Cloudflare, could serve a doctored page that reads the input or the delivered value. The label and name shown on the page do not protect against this. A man in the middle can relay the PIN to the real server and show the real label. They only guard against wrong links and honest mistakes. Use this for short authorized handoffs. There is no HTTP read-back route. Outbound values are delivered once, only to a browser key sent with a correct PIN.
 
-The server binds to loopback. A transient systemd user unit runs the server and a [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/). Neither restarts automatically. A local Unix socket in the user runtime directory supplies status while the server is active. The app does not write invitation files or request logs. Protect the terminal output.
+The server binds to loopback. A transient systemd user unit runs the server and a [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/). Neither restarts automatically. A local Unix socket, `$XDG_RUNTIME_DIR/handoff/ID/status.sock`, supplies status while the server is active. The app does not write invitation files or request logs. Protect the terminal output.
 
-Run `node --test transfer.test.mjs` for loopback-only tests with dummy data. They do not contact Cloudflare or display notifications. See [AGENTS.md](AGENTS.md) for the operator checklist.
+Run `node --test transfer.test.mjs` for loopback-only tests with dummy data. They do not contact Cloudflare or display notifications.
+
+`node --test sandbox.test.mjs` checks the sandbox, the event pipe and the notifier. Its systemd checks run only in a systemd user session and are skipped otherwise. The end-to-end check starts a real transfer from a temporary `outbox/test-…/` folder, with a fake `cloudflared` script named in `HANDOFF_CLOUDFLARED`, then stops it and removes the folder. `HANDOFF_CLOUDFLARED` exists for tests only: never set it for a real transfer. See [AGENTS.md](AGENTS.md) for the operator checklist.
