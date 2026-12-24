@@ -14,11 +14,11 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FILE_MAX, SECRET_MAX, createTransfer, destinations, loadSource, parseItems, sanitiseExt } from "./transfer.mjs";
+import { FILE_MAX, SECRET_MAX, createTransfer, destinations, loadSource, outboxName, parseItems, sanitiseExt, shredFile } from "./transfer.mjs";
 
 async function setup(
   t,
-  { mode = "receive", items = [{ label: "Example token" }], expires = Date.now() + 60000 } = {},
+  { mode = "receive", items = [{ label: "Example token" }], expires = Date.now() + 60000, onDelivered } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "handoff-test-"));
   const events = [],
@@ -29,6 +29,7 @@ async function setup(
     items,
     expires,
     recipient: "Test Recipient",
+    ...(onDelivered && { onDelivered }),
     onSave: (label, mode, file) => (events.push(label), saved.push(file)),
     onEnd: (reason) => events.push(reason),
   });
@@ -208,11 +209,6 @@ test("an expired transfer rejects all requests", async (t) => {
   assert.equal((await unlock(slots[0].pin)).status, 410);
 });
 
-test("parseItems resolves relative paths to absolute", () => {
-  const [item] = parseItems("send-file", ["X=users.json"]);
-  assert.equal(item.path, join(process.cwd(), "users.json"));
-});
-
 test("a retried spent PIN gets 410 {used} and never locks the transfer", async (t) => {
   const { slots: [a], unlock2, events } = await setup(t, { mode: "send", items: [
     { label: "A", data: Buffer.from("aa"), name: "a" }, { label: "B", data: Buffer.from("bb"), name: "b" }] });
@@ -227,14 +223,75 @@ test("a retried spent PIN gets 410 {used} and never locks the transfer", async (
   assert.equal((await unlock2("000000", pub)).status, 403);
 });
 
+const R = "/r";
 test("parseItems enforces mode shapes", () => {
-  assert.deepEqual(parseItems("send", ["A key=/tmp/a"]), [{ label: "A key", path: "/tmp/a" }]);
+  assert.deepEqual(parseItems("send", ["A key=a"], { from: "box", root: R }), [{ label: "A key", path: "/r/outbox/box/a" }]);
   assert.deepEqual(parseItems("receive", ["A", "B"]), [{ label: "A" }, { label: "B" }]);
-  for (const [m, a] of [
+  for (const [m, a, o] of [
     ["bogus", ["A"]], ["receive", []], ["receive", ["1","2","3","4","5","6"]],
-    ["receive-file", ["A", "B"]], ["send-file", ["A=/x", "B=/y"]],
-    ["send", ["A"]], ["send", ["A="]], ["send", ["../x=/y"]],
-  ]) assert.throws(() => parseItems(m, a));
+    ["receive-file", ["A", "B"]], ["send-file", ["A=x", "B=y"], { from: "b", root: R }],
+    ["send", ["A"], { from: "b", root: R }], ["send", ["A="], { from: "b", root: R }],
+    ["send", ["../x=y"], { from: "b", root: R }],
+  ]) assert.throws(() => parseItems(m, a, o));
+});
+
+test("outboxName accepts safe names only", () => {
+  assert.equal(outboxName("fixtures"), "fixtures");
+  assert.equal(outboxName("a-1"), "a-1");
+  for (const bad of ["../x", "x/y", ".x", "", "A", "a".repeat(41), undefined])
+    assert.throws(() => outboxName(bad));
+});
+
+test("parseItems maps items into the outbox and refuses escapes", () => {
+  const o = { from: "fixtures", root: "/home/u/state" };
+  assert.deepEqual(parseItems("send", ["Users=users.json"], o), [
+    { label: "Users", path: "/home/u/state/outbox/fixtures/users.json" },
+  ]);
+  for (const bad of ["Label=../../.ssh/id", "Label=.env", "Label=a/b"])
+    assert.throws(() => parseItems("send", [bad], o), bad);
+  assert.throws(() => parseItems("send", ["A=x"], { root: "/r" }));
+  assert.throws(() => parseItems("send-file", ["A=x"]));
+  assert.throws(() => parseItems("receive", ["A"], { from: "x", root: "/r" }));
+  assert.throws(() => parseItems("receive-file", ["A"], { from: "x", root: "/r" }));
+});
+
+test("shredFile removes the file and refuses a symlink", (t) => {
+  const p = tmpFile(t, "topsecret");
+  shredFile(p);
+  assert.throws(() => statSync(p), { code: "ENOENT" });
+  const target = tmpFile(t, "keep");
+  const link = target + ".lnk";
+  symlinkSync(target, link);
+  assert.throws(() => shredFile(link));
+  assert.equal(readFileSync(target, "utf8"), "keep");
+});
+
+test("delivery shreds the source and leaves the other one", async (t) => {
+  const a = tmpFile(t, "aa", "a.txt"), b = tmpFile(t, "bb", "b.txt");
+  const items = [a, b].map((p, i) => ({ label: "L" + i, path: p, data: Buffer.from("x"), name: "n" }));
+  const { slots, unlock2, events } = await setup(t, { mode: "send", items, onDelivered: (s) => shredFile(s.path) });
+  const { pub } = await browserKey();
+  assert.equal((await unlock2(slots[0].pin, pub)).status, 200);
+  assert.throws(() => statSync(a), { code: "ENOENT" });
+  assert.equal(readFileSync(b, "utf8"), "bb");
+  assert.deepEqual(events, ["L0"]);
+});
+
+test("shred failure does not break delivery", async (t) => {
+  const items = [{ label: "L", path: "/nonexistent", data: Buffer.from("x"), name: "n" }];
+  const { slots, unlock2, events } = await setup(t, { mode: "send", items, onDelivered: () => { throw Error("boom"); } });
+  const { pub } = await browserKey();
+  assert.equal((await unlock2(slots[0].pin, pub)).status, 200);
+  assert.deepEqual(events, ["L", "done"]);
+});
+
+test("undelivered sources survive wipe and close", async (t) => {
+  const a = tmpFile(t, "aa", "a.txt");
+  const items = [{ label: "L", path: a, data: Buffer.from("x"), name: "n" }];
+  const { flow } = await setup(t, { mode: "send", items, onDelivered: (s) => shredFile(s.path) });
+  flow.wipe();
+  flow.server.close();
+  assert.equal(readFileSync(a, "utf8"), "aa");
 });
 
 test("PIN length follows direction", async (t) => {

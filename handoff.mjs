@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
-import { MODES, createTransfer, loadSource, parseItems } from "./transfer.mjs";
+import { MODES, createTransfer, loadSource, parseItems, shredFile } from "./transfer.mjs";
 
 process.umask(0o077);
 const root = join(homedir(), ".local/state/one-time-handoff");
@@ -16,7 +16,7 @@ const socket = (id) => join(runtime, "handoff-" + id + ".sock");
 const valid = (id) => /^[0-9a-f]{16}$/.test(id);
 const now = Date.now();
 const usage =
-  'Usage: ./handoff.mjs start [--until ISO_TIMESTAMP] receive|receive-file "Label" ["Another label" ...] | start [--until ISO_TIMESTAMP] send|send-file "Label=path" ["Label=path" ...] | show ID | stop ID';
+  'Usage: ./handoff.mjs start [--until ISO_TIMESTAMP] receive|receive-file "Label" ["Another label" ...] | start [--until ISO_TIMESTAMP] send|send-file --from NAME "Label=filename" ["Label=filename" ...] | show ID | stop ID';
 const titles = {
   receive: "Secret received",
   "receive-file": "File received",
@@ -101,7 +101,12 @@ function launch(id, mode, rawArgs, expires) {
 function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
   if (!valid(id) || !(expires > Date.now()))
     throw Error("Invalid or expired transfer.");
-  const items = parseItems(mode, rawArgs).map((i) =>
+  let from;
+  if (rawArgs[0] === "--from") {
+    from = rawArgs[1];
+    rawArgs = rawArgs.slice(2);
+  }
+  const items = parseItems(mode, rawArgs, { from, root }).map((i) =>
     i.path ? { label: i.label, ...loadSource(i.path, mode) } : i,
   );
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -125,6 +130,12 @@ function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
     stopping = true;
     local.close();
     transfer.wipe();
+    if (from)
+      try {
+        rmdirSync(join(root, "outbox", from));
+      } catch {
+        // ENOTEMPTY (undelivered files) and ENOENT are expected; never block shutdown.
+      }
     transfer.server.close();
     transfer.server.closeAllConnections();
     tunnel?.kill("SIGTERM");
@@ -136,6 +147,7 @@ function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
     items,
     expires,
     recipient,
+    onDelivered: (slot) => shredFile(slot.path),
     onSave(label, _mode, file) {
       notifyUser(
         notify,
@@ -230,18 +242,23 @@ async function main([action, ...args]) {
       throw Error(
         "Expiry must be in the next 24 hours. Default is 17:00 local time today.",
       );
-    const [mode, ...rawArgs] = args;
+    const [mode, ...rest] = args;
     if (!MODES.includes(mode)) throw Error(usage);
-    const parsed = parseItems(mode, rawArgs);
+    let from;
+    if (rest[0] === "--from") {
+      from = rest[1];
+      rest.splice(0, 2);
+    }
+    const rawArgs = rest;
+    const parsed = parseItems(mode, rawArgs, { from, root });
     for (const item of parsed)
       if (item.path) {
         const { data } = loadSource(item.path, mode);
         data.fill(0);
       }
-    // Absolute paths: the transient unit runs in $HOME, not here.
-    const resolved = parsed.map((i) => (i.path ? i.label + "=" + i.path : i.label));
+    // Pass the original Label=FILENAME items; serve re-maps them into the outbox.
     const id = randomBytes(8).toString("hex");
-    launch(id, mode, resolved, expires);
+    launch(id, mode, from ? ["--from", from, ...rawArgs] : rawArgs, expires);
     console.error("Transfer ID " + id);
     for (let i = 0; i < 90; i++) {
       await wait(500);

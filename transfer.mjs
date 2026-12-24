@@ -19,13 +19,14 @@ import {
   openSync,
   linkSync,
   fstatSync,
+  writeSync,
   readSync,
   unlinkSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
 import { isUtf8 } from "node:buffer";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 
 const page = readFileSync(new URL("./page.html", import.meta.url), "utf8");
 const same = (a, b) =>
@@ -61,19 +62,60 @@ export function destinations(labels) {
   return names;
 }
 
-export function parseItems(mode, args) {
+export function outboxName(name) {
+  if (typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name))
+    throw Error("Use an outbox name of 1 to 40 characters: a-z, 0-9 and -.");
+  return name;
+}
+
+function outboxFile(name) {
+  if (
+    name.length > 255 ||
+    name.startsWith(".") ||
+    /[/\\\0]/.test(name) ||
+    /[\x00-\x1f]/.test(name)
+  )
+    throw Error("Use a bare file name inside the outbox folder.");
+  return name;
+}
+
+export function parseItems(mode, args, { from, root } = {}) {
   if (!MODES.includes(mode)) throw Error("Unknown mode.");
   if (mode.endsWith("-file") && args.length !== 1)
     throw Error("File modes take exactly one item.");
+  if (outbound(mode)) {
+    if (from === undefined) throw Error("Outbound modes need --from NAME.");
+    outboxName(from);
+  } else if (from !== undefined) throw Error("--from is only for send and send-file.");
   const items = args.map((arg) => {
     if (!outbound(mode)) return { label: arg };
     const at = arg.indexOf("=");
     if (at < 0 || at === arg.length - 1)
-      throw Error("Use Label=path for each item.");
-    return { label: arg.slice(0, at), path: resolve(arg.slice(at + 1)) };
+      throw Error("Use Label=filename for each item.");
+    return {
+      label: arg.slice(0, at),
+      path: join(root, "outbox", from, outboxFile(arg.slice(at + 1))),
+    };
   });
   destinations(items.map((i) => i.label));
   return items;
+}
+
+export function shredFile(path) {
+  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+  try {
+    let left = fstatSync(fd).size;
+    while (left > 0) {
+      const chunk = randomBytes(Math.min(left, 65536));
+      let off = 0;
+      while (off < chunk.length) off += writeSync(fd, chunk, off, chunk.length - off, null);
+      left -= chunk.length;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  unlinkSync(path);
 }
 
 export function loadSource(path, mode) {
@@ -128,6 +170,7 @@ export function createTransfer({
   items,
   expires,
   recipient,
+  onDelivered = () => {},
   onSave = () => {},
   onEnd = () => {},
 }) {
@@ -136,7 +179,7 @@ export function createTransfer({
   const paths = destinations(items.map((i) => i.label));
   const base = "/" + randomBytes(16).toString("hex") + "/";
   const pins = new Set();
-  const slots = items.map(({ label, data, name }, i) => {
+  const slots = items.map(({ label, data, name, path }, i) => {
     let pin;
     do {
       pin = String(out ? randomInt(100000, 1000000) : randomInt(1000, 10000));
@@ -145,7 +188,7 @@ export function createTransfer({
     return {
       label,
       pin,
-      ...(out ? { data, name } : { file: join(dir, paths[i]) }),
+      ...(out ? { data, name, path } : { file: join(dir, paths[i]) }),
       saved: false,
       ticket: randomBytes(32).toString("hex"),
     };
@@ -173,6 +216,10 @@ export function createTransfer({
   const finish = (slot, respond) => {
     closed = slots.every((s) => s.saved);
     respond();
+    if (out)
+      try {
+        onDelivered(slot);
+      } catch {}
     try {
       onSave(slot.label, mode, slot.file);
     } finally {
