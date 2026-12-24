@@ -10,22 +10,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTransfer, destinations } from "./transfer.mjs";
+import { createTransfer, destinations, parseItems } from "./transfer.mjs";
 
 async function setup(
   t,
-  labels = ["Example token"],
-  expires = Date.now() + 60000,
+  { mode = "receive", items = [{ label: "Example token" }], expires = Date.now() + 60000 } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "handoff-test-"));
   const events = [];
   const flow = createTransfer({
     dir,
-    labels,
+    mode,
+    items,
     expires,
     recipient: "Test Recipient",
-    onSave: (label) => events.push(label),
-    onEnd: () => events.push("closed"),
+    onSave: (label, mode) => events.push(label),
+    onEnd: (reason) => events.push(reason),
   });
   const { server, snapshot } = flow;
   t.after(() => {
@@ -103,6 +103,8 @@ test("the public page withholds labels and rejects wrong origins, guesses and un
     unlock,
     send,
     dir,
+    events,
+    snapshot,
   } = await setup(t);
   assert.equal((await fetch(origin)).status, 404);
   const page = await fetch(url);
@@ -124,7 +126,9 @@ test("the public page withholds labels and rejects wrong origins, guesses and un
   assert.equal((await send("unknown", {})).status, 403);
   for (let i = 0; i < 5; i++)
     assert.equal((await unlock("0000")).status, i === 4 ? 429 : 403);
-  assert.equal((await unlock(slot.pin)).status, 429);
+  assert.equal((await unlock(slot.pin)).status, 410);
+  assert.deepEqual(events, ["locked"]);
+  assert.equal(snapshot().locked, true);
   assert.deepEqual(readdirSync(dir), []);
 });
 
@@ -137,7 +141,7 @@ test("two PINs route independently, one winner for concurrent submissions, one n
     send,
     events,
     snapshot,
-  } = await setup(t, labels);
+  } = await setup(t, { items: labels.map((label) => ({ label })) });
   assert.match(a.pin, /^\d{4}$/);
   assert.notEqual(a.pin, b.pin);
   const first = await (await unlock(a.pin)).json();
@@ -164,7 +168,7 @@ test("two PINs route independently, one winner for concurrent submissions, one n
   assert.equal(res.status, 201);
   assert.deepEqual(await res.json(), { saved: true, more: false });
   assert.equal(readFileSync(b.file, "utf8"), "second-dummy");
-  assert.deepEqual(events, [...labels, "closed"]);
+  assert.deepEqual(events, [...labels, "done"]);
   assert.equal((await fetch(url)).status, 410);
 });
 
@@ -189,11 +193,26 @@ test("invalid or empty payloads cannot consume a PIN and existing files cannot b
   assert.equal((await send(ticket, body)).status, 500);
   assert.equal(readFileSync(slot.file, "utf8"), "existing");
   assert.deepEqual(readdirSync(dir), ["example-token"]);
-  assert.deepEqual(events, ["closed"]);
+  assert.deepEqual(events, ["error"]);
 });
 
 test("an expired transfer rejects all requests", async (t) => {
-  const { url, slots, unlock } = await setup(t, ["Example"], Date.now() - 1);
+  const { url, slots, unlock } = await setup(t, { items: [{ label: "Example" }], expires: Date.now() - 1 });
   assert.equal((await fetch(url)).status, 410);
   assert.equal((await unlock(slots[0].pin)).status, 410);
+});
+
+test("parseItems enforces mode shapes", () => {
+  assert.deepEqual(parseItems("send", ["A key=/tmp/a"]), [{ label: "A key", path: "/tmp/a" }]);
+  assert.deepEqual(parseItems("receive", ["A", "B"]), [{ label: "A" }, { label: "B" }]);
+  for (const [m, a] of [
+    ["bogus", ["A"]], ["receive", []], ["receive", ["1","2","3","4","5","6"]],
+    ["receive-file", ["A", "B"]], ["send-file", ["A=/x", "B=/y"]],
+    ["send", ["A"]], ["send", ["A="]], ["send", ["../x=/y"]],
+  ]) assert.throws(() => parseItems(m, a));
+});
+
+test("PIN length follows direction", async (t) => {
+  const { slots } = await setup(t, { mode: "send", items: [{ label: "S", data: Buffer.from("x"), name: "s" }] });
+  assert.match(slots[0].pin, /^\d{6}$/);
 });

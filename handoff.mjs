@@ -107,10 +107,11 @@ function serve(id, expires, recipient, cloud, notify, labels) {
   }
   const transfer = createTransfer({
     dir,
-    labels,
+    mode: "receive",
+    items: labels.map((label) => ({ label })),
     expires,
     recipient,
-    onSave(label) {
+    onSave(label, mode) {
       execFile(
         notify,
         [
@@ -124,7 +125,7 @@ function serve(id, expires, recipient, cloud, notify, labels) {
         () => {},
       );
     },
-    onEnd() {
+    onEnd(reason) {
       setTimeout(finish, 3500);
     },
   });

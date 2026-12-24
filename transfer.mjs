@@ -25,9 +25,14 @@ const same = (a, b) =>
   Buffer.byteLength(a) === b.length &&
   timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
+export const MODES = ["receive", "send", "receive-file", "send-file"];
+export const SECRET_MAX = 16384,
+  FILE_MAX = 1048576;
+const outbound = (mode) => mode.startsWith("send");
+
 export function destinations(labels) {
-  if (!labels.length || labels.length > 10)
-    throw Error("Provide 1 to 10 labels.");
+  if (!labels.length || labels.length > 5)
+    throw Error("Provide 1 to 5 labels.");
   const names = labels.map((label) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}$/.test(label))
       throw Error(
@@ -43,27 +48,45 @@ export function destinations(labels) {
   return names;
 }
 
+export function parseItems(mode, args) {
+  if (!MODES.includes(mode)) throw Error("Unknown mode.");
+  if (mode.endsWith("-file") && args.length !== 1)
+    throw Error("File modes take exactly one item.");
+  const items = args.map((arg) => {
+    if (!outbound(mode)) return { label: arg };
+    const at = arg.indexOf("=");
+    if (at < 0 || at === arg.length - 1)
+      throw Error("Use Label=path for each item.");
+    return { label: arg.slice(0, at), path: arg.slice(at + 1) };
+  });
+  destinations(items.map((i) => i.label));
+  return items;
+}
+
 export function createTransfer({
   dir,
-  labels,
+  mode,
+  items,
   expires,
   recipient,
   onSave = () => {},
   onEnd = () => {},
 }) {
-  const paths = destinations(labels);
+  if (!MODES.includes(mode)) throw Error("Unknown mode.");
+  const out = outbound(mode);
+  const paths = destinations(items.map((i) => i.label));
   const base = "/" + randomBytes(16).toString("hex") + "/";
   const pins = new Set();
-  const slots = labels.map((label, i) => {
+  const slots = items.map(({ label, data, name }, i) => {
     let pin;
     do {
-      pin = String(randomInt(1000, 10000));
+      pin = String(out ? randomInt(100000, 1000000) : randomInt(1000, 10000));
     } while (pins.has(pin));
     pins.add(pin);
     return {
       label,
       pin,
-      file: join(dir, paths[i]),
+      ...(out ? { data, name } : { file: join(dir, paths[i]) }),
       saved: false,
       ticket: randomBytes(32).toString("hex"),
     };
@@ -76,6 +99,7 @@ export function createTransfer({
     origin,
     closed = false;
   const snapshot = () => ({
+    mode,
     url: origin && origin + base,
     expires,
     locked: failures >= 5,
@@ -141,7 +165,13 @@ export function createTransfer({
         if (!send) {
           if (failures >= 5) return reply(429);
           const match = slots.find((s) => !s.saved && same(data.pin, s.pin));
-          if (!match) return reply(++failures >= 5 ? 429 : 403);
+          if (!match) {
+            if (++failures < 5) return reply(403);
+            closed = true;
+            reply(429);
+            onEnd("locked");
+            return;
+          }
           return json({
             key,
             ticket: match.ticket,
@@ -195,7 +225,7 @@ export function createTransfer({
         } catch {
           closed = true;
           reply(500);
-          onEnd();
+          onEnd("error");
           return;
         } finally {
           secret.fill(0);
@@ -208,9 +238,9 @@ export function createTransfer({
           "application/json",
         );
         try {
-          onSave(slot.label);
+          onSave(slot.label, mode);
         } finally {
-          if (closed) onEnd();
+          if (closed) onEnd("done");
         }
       } catch {
         if (!res.headersSent) reply(400);
@@ -221,6 +251,9 @@ export function createTransfer({
   return {
     server,
     snapshot,
+    wipe() {
+      for (const s of slots) s.data?.fill(0);
+    },
     activate(url) {
       if (origin) throw Error("Already active");
       origin = url;
