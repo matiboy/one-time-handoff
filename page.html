@@ -84,6 +84,24 @@
         background: none;
         padding-bottom: 0;
       }
+      textarea {
+        width: 100%;
+        min-height: 110px;
+        margin: 6px 0 16px;
+        padding: 14px;
+        border: 1px solid #a6b8b1;
+        border-radius: 10px;
+        font: 15px/1.4 ui-monospace, monospace;
+        resize: vertical;
+        overflow-wrap: anywhere;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+      }
+      .row button {
+        margin-bottom: 12px;
+      }
       #status {
         color: #9d3021;
         font-size: 14px;
@@ -95,7 +113,7 @@
     </style>
   </head>
   <body>
-    <main>
+    <main data-mode="MODEPLACEHOLDER">
       <header>
         <svg
           aria-hidden="true"
@@ -112,7 +130,7 @@
       </header>
       <section id="gate">
         <h1>Enter your PIN</h1>
-        <p>
+        <p id="intro">
           Your four-digit PIN reveals which secret to send and who will receive
           it.
         </p>
@@ -149,22 +167,66 @@
             spellcheck="false"
             required
           />
-          <button>Send once</button>
+          <input type="file" id="file" hidden />
+          <button id="sendbtn">Send once</button>
         </form>
         <button type="button" class="secondary" id="back">
           Use a different PIN
         </button>
       </section>
       <section id="saved" hidden>
-        <h1>Secret delivered</h1>
+        <h1 id="savedhead">Secret delivered</h1>
         <p id="receipt"></p>
         <button id="next" hidden>Enter another PIN</button>
+      </section>
+      <section id="reveal" hidden>
+        <h1 id="rlabel"></h1>
+        <p id="rnote"></p>
+        <div id="textbox">
+          <label for="plain">Value</label>
+          <textarea
+            id="plain"
+            readonly
+            hidden
+            autocomplete="off"
+            spellcheck="false"
+          ></textarea>
+          <div class="row">
+            <button type="button" id="show">Show</button>
+            <button type="button" id="copy">Copy</button>
+          </div>
+        </div>
+        <button type="button" id="again" hidden>Save again</button>
+        <button type="button" class="secondary" id="another">
+          Enter another PIN
+        </button>
       </section>
       <div id="status" role="alert"></div>
     </main>
     <script nonce="CSPNONCE">
       const el = (id) => document.getElementById(id),
         notice = (msg) => (el("status").textContent = msg);
+      const mode = document.querySelector("main").dataset.mode,
+        outbound = mode.startsWith("send"),
+        isFile = mode.endsWith("-file"),
+        FILE_MAX = 1048576,
+        SECRET_MAX = 16384;
+      const pinLen = outbound ? 6 : 4;
+      el("code").minLength = el("code").maxLength = pinLen;
+      el("code").pattern = "[0-9]{" + pinLen + "}";
+      el("intro").textContent = outbound
+        ? "Your six-digit PIN reveals what is waiting for you. Each PIN works once."
+        : "Your four-digit PIN reveals which " +
+          (isFile ? "file" : "secret") +
+          " to send and who will receive it.";
+      if (mode === "receive-file") {
+        el("value").hidden = true;
+        el("value").required = false;
+        el("file").hidden = false;
+        el("sendbtn").textContent = "Send file once";
+        el("savedhead").textContent = "File delivered";
+      }
+      if (mode === "send-file") el("textbox").hidden = true;
       const post = (url, payload, extra = {}) =>
         fetch(url, {
           method: "POST",
@@ -174,18 +236,80 @@
           credentials: "omit",
           redirect: "error",
         });
-      let token, key;
+      const to64 = (v) => {
+        const u = new Uint8Array(v);
+        let s = "";
+        for (let i = 0; i < u.length; i += 0x8000)
+          s += String.fromCharCode(...u.subarray(i, i + 0x8000));
+        return btoa(s);
+      };
+      const from64 = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
+      let token, key, plainText, blob, blobName, blobUrl;
+      function unlinkBlob() {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
       function reset() {
-        token = key = null;
+        token = key = plainText = blob = blobName = null;
+        unlinkBlob();
         notice("");
-        for (const id of ["label", "recipient", "prompt", "receipt"])
+        for (const id of ["label", "recipient", "prompt", "receipt", "rlabel", "rnote"])
           el(id).textContent = "";
-        el("value").value = el("code").value = "";
-        el("saved").hidden = el("upload").hidden = true;
+        el("value").value = el("code").value = el("plain").value = "";
+        el("file").value = "";
+        el("plain").hidden = true;
+        el("show").textContent = "Show";
+        el("again").hidden = true;
+        el("saved").hidden = el("upload").hidden = el("reveal").hidden = true;
         el("gate").hidden = false;
         el("code").focus();
       }
-      el("back").onclick = el("next").onclick = reset;
+      el("back").onclick = el("next").onclick = el("another").onclick = reset;
+      async function open(data, priv) {
+        const epk = await crypto.subtle.importKey(
+          "jwk",
+          data.epk,
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          [],
+        );
+        const bits = await crypto.subtle.deriveBits(
+          { name: "ECDH", public: epk },
+          priv,
+          256,
+        );
+        const hk = await crypto.subtle.importKey("raw", bits, "HKDF", false, [
+          "deriveKey",
+        ]);
+        const aes = await crypto.subtle.deriveKey(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: new Uint8Array(32),
+            info: new TextEncoder().encode("one-time-handoff v1"),
+          },
+          hk,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["decrypt"],
+        );
+        return crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: from64(data.iv) },
+          aes,
+          from64(data.ct),
+        );
+      }
+      function download() {
+        unlinkBlob();
+        blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = blobName;
+        a.hidden = true;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
       el("access").onsubmit = async (e) => {
         e.preventDefault();
         notice("");
@@ -195,16 +319,55 @@
         try {
           const pin = el("code").value;
           el("code").value = "";
-          const r = await post("unlock", { pin });
+          let pair, payload = { pin };
+          if (outbound) {
+            pair = await crypto.subtle.generateKey(
+              { name: "ECDH", namedCurve: "P-256" },
+              false,
+              ["deriveBits"],
+            );
+            payload.pub = await crypto.subtle.exportKey("jwk", pair.publicKey);
+          }
+          const r = await post("unlock", payload);
           if (!r.ok)
             return notice(
               r.status === 429
-                ? "Too many attempts. Contact the recipient."
+                ? "Too many wrong PINs. This transfer is now closed. Contact the recipient."
                 : r.status === 403
                   ? "Check the PIN and try again."
-                  : "Transfer unavailable.",
+                  : r.status === 410
+                    ? "This transfer has ended."
+                    : "Transfer unavailable.",
             );
           const data = await r.json();
+          if (outbound) {
+            let plain;
+            try {
+              plain = await open(data, pair.privateKey);
+            } catch {
+              return notice(
+                "This PIN is now closed but the value could not be decrypted. Ask the sender to start a new transfer.",
+              );
+            }
+            el("gate").hidden = true;
+            el("reveal").hidden = false;
+            el("rlabel").textContent = data.label;
+            if (mode === "send") {
+              plainText = new TextDecoder().decode(plain);
+              el("plain").value = plainText;
+              el("rnote").textContent =
+                "From " + data.sender + ". This PIN is now closed — copy it now.";
+              el("show").focus();
+            } else {
+              blob = new Blob([plain]);
+              blobName = data.name || "download";
+              download();
+              el("rnote").textContent =
+                "From " + data.sender + ". Downloaded " + blobName + ". This PIN is now closed.";
+              el("again").hidden = false;
+            }
+            return;
+          }
           key = await crypto.subtle.importKey(
             "jwk",
             data.key,
@@ -215,10 +378,13 @@
           token = data.ticket;
           el("label").textContent = data.label;
           el("recipient").textContent = data.recipient;
-          el("prompt").textContent = "Paste the " + data.label;
+          el("prompt").textContent = isFile
+            ? "Choose the " + data.label + " file (up to 1 MiB)"
+            : "Paste the " + data.label;
+          el("prompt").htmlFor = isFile ? "file" : "value";
           el("gate").hidden = true;
           el("upload").hidden = false;
-          el("value").focus();
+          (isFile ? el("file") : el("value")).focus();
         } catch {
           notice(
             "Could not unlock this transfer. Check the link and your connection.",
@@ -227,15 +393,42 @@
           b.disabled = false;
         }
       };
+      el("show").onclick = () => {
+        el("plain").hidden = !el("plain").hidden;
+        el("show").textContent = el("plain").hidden ? "Show" : "Hide";
+      };
+      el("copy").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(plainText);
+          el("copy").textContent = "Copied";
+          setTimeout(() => (el("copy").textContent = "Copy"), 1500);
+        } catch {
+          notice("Could not copy. Use Show and copy it by hand.");
+        }
+      };
+      el("again").onclick = () => blob && download();
       el("transfer").onsubmit = async (e) => {
         e.preventDefault();
         notice("");
-        const b = el("transfer").querySelector("button"),
-          input = el("value");
+        const b = el("sendbtn"),
+          input = isFile ? el("file") : el("value");
         if (b.disabled) return;
-        const bytes = new TextEncoder().encode(input.value);
-        if (!input.value.trim() || bytes.length > 16384)
-          return notice("Enter a non-empty secret up to 16 KiB.");
+        let bytes, ext;
+        if (isFile) {
+          const f = input.files[0];
+          if (!f || f.size < 1 || f.size > FILE_MAX)
+            return notice("Choose a file between 1 byte and 1 MiB.");
+          bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.length < 1 || bytes.length > FILE_MAX)
+            return notice("Choose a file between 1 byte and 1 MiB.");
+          const dot = f.name.lastIndexOf(".");
+          ext = dot >= 0 ? f.name.slice(dot + 1) : "";
+        } else {
+          bytes = new TextEncoder().encode(input.value);
+          if (!input.value.trim() || bytes.length > SECRET_MAX)
+            return notice("Enter a non-empty secret up to 16 KiB.");
+        }
+        const idle = b.textContent;
         el("back").disabled = b.disabled = input.disabled = true;
         b.textContent = "Sending…";
         try {
@@ -244,8 +437,7 @@
             true,
             ["encrypt"],
           );
-          const iv = crypto.getRandomValues(new Uint8Array(12)),
-            to64 = (v) => btoa(String.fromCharCode(...new Uint8Array(v)));
+          const iv = crypto.getRandomValues(new Uint8Array(12));
           const ct = await crypto.subtle.encrypt(
             { name: "AES-GCM", iv },
             aes,
@@ -258,11 +450,9 @@
             await crypto.subtle.exportKey("raw", aes),
           );
           input.value = "";
-          const r = await post(
-            "send",
-            { iv: to64(iv), ct: to64(ct), wrap: to64(wrap) },
-            { "X-Upload": token },
-          );
+          const body = { iv: to64(iv), ct: to64(ct), wrap: to64(wrap) };
+          if (isFile && ext) body.ext = ext;
+          const r = await post("send", body, { "X-Upload": token });
           if (r.status !== 201) throw Error();
           const result = await r.json();
           if (!result.saved) throw Error();
@@ -279,7 +469,7 @@
           );
         } finally {
           el("back").disabled = b.disabled = input.disabled = false;
-          b.textContent = "Send once";
+          b.textContent = idle;
         }
       };
       window.addEventListener("pagehide", reset);

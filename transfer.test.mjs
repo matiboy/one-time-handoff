@@ -413,3 +413,21 @@ test("loadSource rejects a FIFO without blocking", (t) => {
   execFileSync("mkfifo", [p]);
   assert.throws(() => loadSource(p, "send"), /Not a regular file/);
 });
+
+test("the page carries the mode and nothing else about the transfer", async (t) => {
+  for (const mode of ["receive", "send", "receive-file", "send-file"]) {
+    const dir = mkdtempSync(join(tmpdir(), "handoff-src-"));
+    const src = join(dir, "Secret Label.txt");
+    writeFileSync(src, "hello");
+    const items = mode.startsWith("send")
+      ? [{ label: "Secret Label", ...loadSource(src, mode) }]
+      : [{ label: "Secret Label" }];
+    const { url } = await setup(t, { mode, items });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const html = await (await fetch(url)).text();
+    assert(html.includes('data-mode="' + mode + '"'), mode);
+    assert(!html.includes("MODEPLACEHOLDER"), mode);
+    assert(!html.includes("Secret Label"), mode);
+    assert(!html.includes("Test Recipient"), mode);
+  }
+});

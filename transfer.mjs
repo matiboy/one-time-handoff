@@ -207,7 +207,11 @@ export function createTransfer({
         if (!origin || new URL(origin).host !== req.headers.host)
           return reply(404);
         if (req.url === base && req.method === "GET")
-          return reply(200, page.replaceAll("CSPNONCE", nonce), "text/html");
+          return reply(
+            200,
+            page.replaceAll("CSPNONCE", nonce).replaceAll("MODEPLACEHOLDER", mode),
+            "text/html",
+          );
         if (
           req.method !== "POST" ||
           ![base + "unlock", base + "send"].includes(req.url)
