@@ -21,13 +21,13 @@ To override the deadline, place `--until` and an ISO timestamp with an explicit 
 ./handoff.mjs start --until "$(date -d '+6 hours' --iso-8601=seconds)" receive "Example client secret"
 ```
 
-5. Check `systemctl --user is-active handoff-ID.service` with the returned ID. Open the full URL and verify that the page shows only a PIN prompt. Allow DNS time to propagate. Enter a correct PIN to check the displayed label and recipient, then close the tab without submitting. Unlocking alone does not consume the PIN. Never submit dummy data to a real transfer.
+5. Check `systemctl --user is-active handoff-ID.service` with the returned ID. Open the full URL and verify that the page shows only a PIN prompt. Allow DNS time to propagate. In inbound modes, enter a correct PIN to check the displayed label and recipient, then close the tab without submitting. Unlocking alone does not consume an inbound PIN. Never submit dummy data to a real transfer. In `send` and `send-file`, check only that the page shows the 6-digit PIN prompt. **Never enter a real outbound PIN: a correct PIN delivers the value and burns the PIN.**
 6. Give the owner the full URL including its trailing slash, the PIN for each label, the deadline with timezone and, for inbound modes, the local file path. Recommend sharing the PIN through a separate channel. Keep actual credentials out of chat.
 
 ## Outbound sources (`send`, `send-file`)
 
 - The user creates each source with `nvsecret <path>` in their zsh shell. Never write a secret into a source file yourself and never `cat` or print a source file. The value must not enter chat, logs or your context.
-- `start` refuses a symlink, FIFO, non-regular or foreign-owned file, a file under 1 byte or over the cap, and (for `send`) invalid UTF-8. One trailing newline is stripped.
+- `start` refuses a symlink, FIFO, non-regular or foreign-owned file, a file under 1 byte or over the cap, and (for `send`) invalid UTF-8. One trailing newline (`\n` or `\r\n`) is stripped.
 - Each outbound PIN closes the moment it is used. If the recipient reports a "PIN closed" message with no value, start a new transfer.
 - Source files are never touched by the app. After the recipient has collected the value (check the "Secret collected" or "File downloaded" alert or `show`), remove each source with `shred -u <path>`.
 

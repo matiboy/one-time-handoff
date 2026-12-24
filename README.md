@@ -39,9 +39,9 @@ For `send` and `send-file`, each `Label=path` names a local file. The checks run
 - be a regular file you own
 - be at least 1 byte and no more than the cap (16 KiB for `send`, 1 MiB for `send-file`)
 
-For `send`, the file must be valid UTF-8 text. One trailing newline is removed. A blank file is refused. The value never appears in a command line.
+For `send`, the file must be valid UTF-8 text. One trailing newline (`\n` or `\r\n`) is removed. A blank file is refused. The value never appears in a command line.
 
-The server reads the files once and holds them in memory. Source files are left untouched. After the recipient has collected them, remove them with `shred -u -- "$path"`. To create one without leaving copies, use `nvsecret <path>`.
+`start` checks each source, then the service reads it again at launch and keeps that copy in memory. Leave the file unchanged until the link is live. Source files are left untouched. After the recipient has collected them, remove them with `shred -u -- "$path"`. To create one without leaving copies, use `nvsecret <path>`.
 
 ## PINs and lockout
 
@@ -49,7 +49,7 @@ Inbound PINs have 4 digits. Outbound PINs have 6.
 
 An outbound PIN closes as the value is delivered, before the reply is sent. If delivery fails after that, the recipient sees a "PIN closed" message and you must start a new transfer. For `send-file`, the recipient's browser saves the file under its original base name.
 
-Five wrong PINs in any mode end the whole transfer. The server and tunnel stop, a "Transfer locked" alert is shown and `show` reports `locked`. Start a new transfer for anything not yet delivered.
+Five wrong PINs in any mode end the whole transfer. The server and tunnel stop, a "Transfer locked" alert is shown and `show` reports `locked` only briefly. The service stops within a few seconds, after which `show` says "No active handoff found". Start a new transfer for anything not yet delivered.
 
 ## Check progress or cancel
 
