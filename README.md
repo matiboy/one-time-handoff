@@ -40,7 +40,7 @@ nvsecret ~/.local/state/one-time-handoff/outbox/staging-db/password.txt
 ./handoff.mjs start send --from staging-db "Staging DB password=password.txt"
 ```
 
-`--from NAME` is required for outbound modes and refused for inbound modes. Each `Label=filename` takes a bare file name inside that folder: a slash, `..` or a leading dot is refused. The outbox folder and its parent must be real folders you own, not symlinks. The checks run at start, so a mistake fails before a link exists. Each file must:
+`--from NAME` is required for outbound modes and refused for inbound modes. Each `Label=filename` takes a bare file name inside that folder, matching `[A-Za-z0-9_][A-Za-z0-9._-]{0,99}`: letters, digits, `.`, `_` and `-`, with no spaces and no leading `-` or dot. A slash or `..` is refused. Rename a file such as `Invoice 2026.pdf` to `invoice-2026.pdf` first. The outbox folder and its parent must be real folders you own, not symlinks. The checks run at start, so a mistake fails before a link exists. Each file must:
 
 - open without following symlinks
 - not be a FIFO
@@ -51,7 +51,7 @@ For `send`, the file must be valid UTF-8 text. One trailing newline (`\n` or `\r
 
 `start` checks each source, then the service reads it again at launch and keeps that copy in memory. Leave the file unchanged until the link is live.
 
-When a value has been delivered, the service shreds its source file: it overwrites the bytes, flushes them to disk and deletes the file. Undelivered files are kept, so you can start a new transfer from the same folder. When the transfer ends, an empty outbox folder is removed; a folder that still holds files stays. SSDs and copy-on-write filesystems can still hold earlier copies.
+When a value has been delivered, the service shreds its source file: it overwrites the bytes, flushes them to disk and deletes the file. Undelivered files are kept, so you can start a new transfer from the same folder. When the transfer ends, an empty outbox folder is removed; a folder that still holds files stays. A second transfer cannot use the same outbox folder while the first is live. SSDs and copy-on-write filesystems can still hold earlier copies.
 
 ## PINs and lockout
 
@@ -74,23 +74,29 @@ The server and tunnel stop after the last item, cancellation, a storage error, l
 
 ## Sandbox
 
-Each transfer runs in its own transient systemd user unit, `handoff-ID.service`, which the operating system confines. Inside it, `$HOME` and `$XDG_RUNTIME_DIR` are empty and the system folders are read-only. The unit can see only:
+Each transfer runs in its own transient systemd user unit, `handoff-ID.service`, which the operating system confines. **The sandbox hides files, not the network.** Inside it, `$HOME` and `$XDG_RUNTIME_DIR` contain only the bind-mount skeleton: the empty parent folders of the paths listed below. The system folders, including `/etc`, are readable and read-only. The unit can see only these folders of yours:
 
 - its own transfer folder, read-write: `outbox/NAME/` for outbound modes, `ID/` for inbound modes;
 - its runtime folder `$XDG_RUNTIME_DIR/handoff/ID/`, read-write, which holds the status socket `status.sock` and the event pipe `events.fifo`;
 - read-only: this checkout, the Node.js install folder and the `cloudflared` binary.
 
-Other transfers' folders, `~/.ssh`, the ssh-agent, the keyring and the session D-Bus are not visible. `/tmp` and `/dev` are private. cloudflared runs with `HOME=/tmp`.
+Other transfers' folders, `~/.ssh`, the ssh-agent, the keyring and the session D-Bus are not visible. `/tmp` and `/dev` are private, and the unit has its own process namespace (`PrivatePIDs=yes`), so it cannot see or signal other processes. cloudflared runs with `HOME=/tmp`.
 
-Desktop alerts need the session D-Bus, so they come from a separate unit, `handoff-ID-notify.service`, which runs outside the sandbox. The sandboxed server writes one short JSON line per event to `events.fifo`. The notifier ignores anything it does not recognise and calls `notify-send` with fixed titles, without a shell. It is bound to the main unit and stops with it. It then removes the runtime folder and an empty outbox folder.
+The unit shares the host's network. It can connect to every service listening on `127.0.0.1` and to abstract Unix sockets. For example, Caddy's admin API on port 2019 has no authentication and could be told to serve `$HOME`. `IPAddressDeny=` and `RestrictNetworkInterfaces=` have no effect in a user unit, so the sandbox does not limit this.
+
+Desktop alerts need the session D-Bus, so they come from a separate unit, `handoff-ID-notify.service`, which runs outside the sandbox. The sandboxed server writes one short JSON line per event to `events.fifo`. The notifier ignores anything it does not recognise and calls `notify-send` with fixed titles, without a shell. It accepts each of the transfer's labels once, which it gets on its own command line, plus one "Transfer locked" and one "Transfer failed", so a flood of events shows at most the number of items plus two alerts. It runs one `notify-send` at a time. Before it shows a saved path it checks that the file is a regular file you own with a single link. Otherwise it shows "Check received file" without the path. It is bound to the main unit and stops with it. It then removes the runtime folder, the outbox lock and an empty transfer folder (outbox or inbound).
+
+Only one live transfer can use an outbox folder. `start` takes the lock `$XDG_RUNTIME_DIR/handoff/outbox-NAME.lock`, which holds the transfer ID, and refuses while that transfer's unit is running. A lock left by a transfer that is no longer running is replaced.
 
 Whoever fills the folder decides what goes out. The sandbox stops a transfer reaching beyond its own folder, but it cannot judge whether the folder's contents should be sent. Do not share a link whose file names you don't recognise.
+
+The sandbox does not cover the network. A compromised server process (for example through a bug in Node.js or in this code) could talk to any local service, such as an unauthenticated admin API on `127.0.0.1`, and through it reach files the sandbox hides. Keep local services that can read your files behind authentication while a transfer is live.
 
 ## Local files and alerts
 
 Each successful transfer triggers a desktop alert with the label. The titles are "Secret received" (`receive`), "File received" (`receive-file`), "Secret collected" (`send`) and "File downloaded" (`send-file`). Lockout shows "Transfer locked" and a storage error shows "Transfer failed".
 
-Received data stays outside this checkout under `~/.local/state/one-time-handoff/ID/`, which `start` creates before the launch. A file is named after the label slug. For example, “Example API token” becomes `example-api-token`. In `receive-file` mode the sanitised extension of the uploaded file is appended (1–10 lowercase letters or digits, otherwise none), for example `test-users-fixture.json`. Files are plaintext, mode 600, in an owner-only directory. A secret is saved without an added newline. A `receive` secret must be a single line up to 16 KiB. A `receive-file` upload must not be empty and is limited to 1 MiB. Existing files are never replaced. Files persist after shutdown.
+Received data stays outside this checkout under `~/.local/state/one-time-handoff/ID/`, which `start` creates before the launch. If nothing was received, the empty folder is removed when the transfer ends. A file is named after the label slug. For example, “Example API token” becomes `example-api-token`. In `receive-file` mode the sanitised extension of the uploaded file is appended (1–10 lowercase letters or digits, otherwise none), for example `test-users-fixture.json`. Files are plaintext, mode 600, in an owner-only directory. A secret is saved without an added newline. A `receive` secret must be a single line up to 16 KiB. A `receive-file` upload must not be empty and is limited to 1 MiB. Existing files are never replaced. Files persist after shutdown.
 
 Pass the file path to the intended command. Avoid showing its contents in a terminal, chat or logs. After use, remove the file with `shred -u -- "$file"`. Storage snapshots, SSDs and copy-on-write filesystems can retain previous data.
 
