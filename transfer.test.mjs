@@ -11,7 +11,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTransfer, destinations, parseItems } from "./transfer.mjs";
+import { FILE_MAX, SECRET_MAX, createTransfer, destinations, parseItems, sanitiseExt } from "./transfer.mjs";
 
 async function setup(
   t,
@@ -51,7 +51,7 @@ async function setup(
 }
 
 // Exercise the browser's Web Crypto primitives against the real HTTP handler.
-async function pack(key, text) {
+async function pack(key, text, extra = {}) {
   const encode = (bytes) => Buffer.from(bytes).toString("base64");
   const { subtle } = crypto;
   const pub = await subtle.importKey(
@@ -68,14 +68,14 @@ async function pack(key, text) {
   const ct = await subtle.encrypt(
     { name: "AES-GCM", iv },
     aes,
-    new TextEncoder().encode(text),
+    typeof text === "string" ? new TextEncoder().encode(text) : text,
   );
   const wrap = await subtle.encrypt(
     { name: "RSA-OAEP" },
     pub,
     await subtle.exportKey("raw", aes),
   );
-  return { iv: encode(iv), ct: encode(ct), wrap: encode(wrap) };
+  return { iv: encode(iv), ct: encode(ct), wrap: encode(wrap), ...extra };
 }
 
 test("a label cannot specify a path or collide with another file", () => {
@@ -187,7 +187,7 @@ test("invalid or empty payloads cannot consume a PIN and existing files cannot b
   assert.equal((await send(ticket, { ...body, ct: "bad" })).status, 400);
   assert.equal((await send(ticket, await pack(key, "   "))).status, 400);
   assert.equal(
-    (await send(ticket, await pack(key, "a".repeat(16385)))).status,
+    (await send(ticket, await pack(key, "a".repeat(SECRET_MAX + 1)))).status,
     400,
   );
   assert.deepEqual(readdirSync(dir), []);
@@ -308,4 +308,52 @@ test("snapshot reports mode and wipe zeroes outbound buffers", async (t) => {
   assert.equal(snapshot().mode, "send");
   flow.wipe();
   assert(data.every((b) => b === 0));
+});
+
+test("receive-file saves exact bytes up to 1 MiB with a sanitised extension", async (t) => {
+  const { slots: [slot], unlock, send, events, snapshot } = await setup(t, { mode: "receive-file" });
+  const { key, ticket, label } = await (await unlock(slot.pin)).json();
+  const bytes = randomBytes(FILE_MAX);
+  const res = await send(ticket, await pack(key, bytes, { ext: "JSON" }));
+  assert.equal(res.status, 201);
+  const file = slot.file + ".json";
+  assert.ok(readFileSync(file).equals(bytes));
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(snapshot().slots[0].file, file);
+  assert.deepEqual(events, [label, "done"]);
+});
+
+test("receive-file ignores an invalid extension and accepts non-text bytes", async (t) => {
+  const { slots: [slot], unlock, send } = await setup(t, { mode: "receive-file" });
+  const { key, ticket } = await (await unlock(slot.pin)).json();
+  const bytes = Uint8Array.of(0, 255, 10, 32, 32);
+  assert.equal((await send(ticket, await pack(key, bytes, { ext: "../evil" }))).status, 201);
+  assert.ok(readFileSync(slot.file).equals(bytes));
+});
+
+test("receive-file rejects empty and oversized files without consuming the PIN", async (t) => {
+  const { slots: [slot], unlock, send, events } = await setup(t, { mode: "receive-file" });
+  const { key, ticket } = await (await unlock(slot.pin)).json();
+  assert.equal((await send(ticket, await pack(key, new Uint8Array(0)))).status, 400);
+  assert.ok([400, 413].includes((await send(ticket, await pack(key, randomBytes(FILE_MAX + 1)))).status));
+  assert.deepEqual(events, []);
+  assert.equal((await send(ticket, await pack(key, randomBytes(10)))).status, 201);
+});
+
+test("uploaded extension is sanitised", () => {
+  assert.equal(sanitiseExt("JSON"), "json");
+  assert.equal(sanitiseExt("gz"), "gz");
+  assert.equal(sanitiseExt("../evil"), "");
+  assert.equal(sanitiseExt(""), "");
+  assert.equal(sanitiseExt("toolongextension"), "");
+  assert.equal(sanitiseExt(5), "");
+});
+
+test("outbound failure after the PIN is claimed replies 500 and ends the transfer", async (t) => {
+  // No data buffer makes the cipher throw, with no patching of Node internals.
+  const { slots: [slot], unlock2, events } = await setup(t, { mode: "send", items: [{ label: "Broken" }] });
+  const { publicKey } = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const pub = await crypto.subtle.exportKey("jwk", publicKey);
+  assert.equal((await unlock2(slot.pin, pub)).status, 500);
+  assert.deepEqual(events, ["error"]);
 });

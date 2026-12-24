@@ -34,6 +34,11 @@ export const SECRET_MAX = 16384,
   FILE_MAX = 1048576;
 const outbound = (mode) => mode.startsWith("send");
 
+export function sanitiseExt(ext) {
+  const e = typeof ext === "string" ? ext.toLowerCase() : "";
+  return /^[a-z0-9]{1,10}$/.test(e) ? e : "";
+}
+
 export function destinations(labels) {
   if (!labels.length || labels.length > 5)
     throw Error("Provide 1 to 5 labels.");
@@ -114,6 +119,16 @@ export function createTransfer({
       pin: saved ? undefined : pin,
     })),
   });
+  // Shared finish: mark closed, reply, notify. `respond` runs after `closed` is set.
+  const finish = (slot, respond) => {
+    closed = slots.every((s) => s.saved);
+    respond();
+    try {
+      onSave(slot.label, mode);
+    } finally {
+      if (closed) onEnd("done");
+    }
+  };
   const server = createServer(
     { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
     async (req, res) => {
@@ -162,7 +177,8 @@ export function createTransfer({
         let body = "";
         for await (const chunk of req) {
           body += chunk.toString("latin1");
-          if (body.length > (send ? 32768 : 1024)) return reply(413);
+          if (body.length > (send ? (mode === "receive-file" ? 1500000 : 32768) : 1024))
+            return reply(413);
         }
         // Check after the last await. Only one request can claim a slot.
         if (closed || Date.now() >= expires || slot?.saved) return reply(410);
@@ -187,31 +203,35 @@ export function createTransfer({
             }
             // No await from here to the reply: one request wins the slot.
             match.saved = true;
-            const eph = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-            const shared = diffieHellman({ privateKey: eph.privateKey, publicKey: peer });
-            const aes = Buffer.from(
-              hkdfSync("sha256", shared, Buffer.alloc(32), "one-time-handoff v1", 32),
-            );
-            const iv = randomBytes(12);
-            const cipher = createCipheriv("aes-256-gcm", aes, iv);
-            const ct = Buffer.concat([cipher.update(match.data), cipher.final(), cipher.getAuthTag()]);
-            shared.fill(0);
-            aes.fill(0);
-            match.data.fill(0);
-            closed = slots.every((s) => s.saved);
-            json({
-              label: match.label,
-              sender: recipient,
-              epk: eph.publicKey.export({ format: "jwk" }),
-              iv: iv.toString("base64"),
-              ct: ct.toString("base64"),
-              ...(mode === "send-file" ? { name: match.name } : {}),
-            });
+            let shared, aes, payload;
             try {
-              onSave(match.label, mode);
+              const eph = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+              shared = diffieHellman({ privateKey: eph.privateKey, publicKey: peer });
+              aes = Buffer.from(
+                hkdfSync("sha256", shared, Buffer.alloc(32), "one-time-handoff v1", 32),
+              );
+              const iv = randomBytes(12);
+              const cipher = createCipheriv("aes-256-gcm", aes, iv);
+              const ct = Buffer.concat([cipher.update(match.data), cipher.final(), cipher.getAuthTag()]);
+              payload = {
+                label: match.label,
+                sender: recipient,
+                epk: eph.publicKey.export({ format: "jwk" }),
+                iv: iv.toString("base64"),
+                ct: ct.toString("base64"),
+                ...(mode === "send-file" ? { name: match.name } : {}),
+              };
+            } catch {
+              closed = true;
+              reply(500);
+              onEnd("error");
+              return;
             } finally {
-              if (closed) onEnd("done");
+              shared?.fill(0);
+              aes?.fill(0);
+              match.data?.fill(0);
             }
+            finish(match, () => json(payload));
             return;
           }
           return json({
@@ -235,18 +255,22 @@ export function createTransfer({
           raw.length !== 32 ||
           iv.length !== 12 ||
           ct.length <= 16 ||
-          ct.length > 16400
+          ct.length > (mode === "receive-file" ? FILE_MAX : SECRET_MAX) + 16
         )
           return reply(400);
         const dec = createDecipheriv("aes-256-gcm", raw, iv);
         raw.fill(0);
         dec.setAuthTag(ct.subarray(-16));
+        let dest;
         const secret = Buffer.concat([
           dec.update(ct.subarray(0, -16)),
           dec.final(),
         ]);
         try {
-          if (!secret.toString("utf8").trim()) return reply(400);
+          if (mode === "receive-file" ? !secret.length : !secret.toString("utf8").trim())
+            return reply(400);
+          const ext = mode === "receive-file" ? sanitiseExt(data.ext) : "";
+          dest = slot.file + (ext ? "." + ext : "");
           // Publish a complete file only. A hard link also refuses to replace an existing destination.
           const temp = join(
             dir,
@@ -260,7 +284,7 @@ export function createTransfer({
             } finally {
               closeSync(fd);
             }
-            linkSync(temp, slot.file);
+            linkSync(temp, dest);
           } finally {
             unlinkSync(temp);
           }
@@ -273,17 +297,14 @@ export function createTransfer({
           secret.fill(0);
         }
         slot.saved = true;
-        closed = slots.every((s) => s.saved);
-        reply(
-          201,
-          JSON.stringify({ saved: true, more: !closed }),
-          "application/json",
+        slot.file = dest;
+        finish(slot, () =>
+          reply(
+            201,
+            JSON.stringify({ saved: true, more: !closed }),
+            "application/json",
+          ),
         );
-        try {
-          onSave(slot.label, mode);
-        } finally {
-          if (closed) onEnd("done");
-        }
       } catch {
         if (!res.headersSent) reply(400);
       }
