@@ -17,11 +17,12 @@ import {
   fsyncSync,
   openSync,
   linkSync,
+  lstatSync,
   unlinkSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const page = readFileSync(new URL("./page.html", import.meta.url), "utf8");
 const same = (a, b) =>
@@ -70,6 +71,31 @@ export function parseItems(mode, args) {
   });
   destinations(items.map((i) => i.label));
   return items;
+}
+
+export function loadSource(path, mode) {
+  const cap = mode === "send-file" ? FILE_MAX : SECRET_MAX;
+  const st = lstatSync(path);
+  if (!st.isFile() || st.uid !== process.getuid())
+    throw Error("Not a regular file you own: " + path);
+  if (st.size < 1 || st.size > cap)
+    throw Error("File is empty or larger than " + cap + " bytes: " + path);
+  let data = readFileSync(path);
+  if (mode === "send") {
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    } catch {
+      throw Error("Not valid UTF-8 text: " + path);
+    }
+    if (text.endsWith("\n")) {
+      text = text.slice(0, -1);
+      if (text.endsWith("\r")) text = text.slice(0, -1);
+    }
+    if (!text.trim()) throw Error("File is blank: " + path);
+    data = Buffer.from(text);
+  }
+  return { data, name: basename(path) };
 }
 
 export function createTransfer({

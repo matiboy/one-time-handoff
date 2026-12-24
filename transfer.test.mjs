@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  mkdirSync,
+  symlinkSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -11,7 +13,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FILE_MAX, SECRET_MAX, createTransfer, destinations, parseItems, sanitiseExt } from "./transfer.mjs";
+import { FILE_MAX, SECRET_MAX, createTransfer, destinations, loadSource, parseItems, sanitiseExt } from "./transfer.mjs";
 
 async function setup(
   t,
@@ -356,4 +358,49 @@ test("outbound failure after the PIN is claimed replies 500 and ends the transfe
   const pub = await crypto.subtle.exportKey("jwk", publicKey);
   assert.equal((await unlock2(slot.pin, pub)).status, 500);
   assert.deepEqual(events, ["error"]);
+});
+
+function tmpFile(t, bytes, name = "src.txt") {
+  const d = mkdtempSync(join(tmpdir(), "handoff-src-"));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const p = join(d, name);
+  if (bytes) writeFileSync(p, bytes);
+  return p;
+}
+
+test("loadSource reads file and base name", (t) => {
+  const p = tmpFile(t, "hello", "tok.txt");
+  const r = loadSource(p, "send");
+  assert.equal(r.data.toString(), "hello");
+  assert.equal(r.name, "tok.txt");
+});
+
+test("loadSource strips one trailing newline", (t) => {
+  assert.equal(loadSource(tmpFile(t, "abc\n\n"), "send").data.toString(), "abc\n");
+  assert.equal(loadSource(tmpFile(t, "abc\r\n"), "send").data.toString(), "abc");
+  assert.equal(loadSource(tmpFile(t, "abc\n\n"), "send-file").data.toString(), "abc\n\n");
+});
+
+test("loadSource rejects non-UTF-8 secrets", (t) => {
+  const p = tmpFile(t, Buffer.from([0xff, 0xfe]));
+  assert.throws(() => loadSource(p, "send"));
+  assert.equal(loadSource(p, "send-file").data.length, 2);
+});
+
+test("loadSource rejects blank, symlink, missing, empty, directory and oversize", (t) => {
+  assert.throws(() => loadSource(tmpFile(t, "\n"), "send"));
+  const p = tmpFile(t, "x");
+  const link = p + ".lnk";
+  symlinkSync(p, link);
+  assert.throws(() => loadSource(link, "send"));
+  assert.throws(() => loadSource(p + ".missing", "send"));
+  const e = tmpFile(t, "");
+  writeFileSync(e, "");
+  assert.throws(() => loadSource(e, "send-file"));
+  const d = mkdtempSync(join(tmpdir(), "handoff-dir-"));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  assert.throws(() => loadSource(d, "send"));
+  assert.throws(() => loadSource(tmpFile(t, Buffer.alloc(SECRET_MAX + 1, 97)), "send"));
+  assert.equal(loadSource(tmpFile(t, Buffer.alloc(SECRET_MAX, 97)), "send").data.length, SECRET_MAX);
+  assert.throws(() => loadSource(tmpFile(t, Buffer.alloc(FILE_MAX + 1, 97)), "send-file"));
 });

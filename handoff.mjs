@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
-import { createTransfer, destinations } from "./transfer.mjs";
+import { MODES, createTransfer, loadSource, parseItems } from "./transfer.mjs";
 
 process.umask(0o077);
 const root = join(homedir(), ".local/state/one-time-handoff");
@@ -16,7 +16,27 @@ const socket = (id) => join(runtime, "handoff-" + id + ".sock");
 const valid = (id) => /^[0-9a-f]{16}$/.test(id);
 const now = Date.now();
 const usage =
-  'Usage: ./handoff.mjs start [--until ISO_TIMESTAMP] "Label" ["Another label" ...] | show ID | stop ID';
+  'Usage: ./handoff.mjs start [--until ISO_TIMESTAMP] receive|receive-file "Label" ["Another label" ...] | start [--until ISO_TIMESTAMP] send|send-file "Label=path" ["Label=path" ...] | show ID | stop ID';
+const titles = {
+  receive: "Secret received",
+  "receive-file": "File received",
+  send: "Secret collected",
+  "send-file": "File downloaded",
+};
+function notifyUser(notify, title, body) {
+  execFile(
+    notify,
+    [
+      "--app-name=One-time transfer",
+      "--urgency=critical",
+      "--expire-time=0",
+      title,
+      body,
+    ],
+    { timeout: 3000 },
+    () => {},
+  );
+}
 function localStatus(id) {
   return new Promise((resolve, reject) => {
     const c = connect(socket(id));
@@ -36,7 +56,7 @@ function localStatus(id) {
 function binary(name) {
   return execFileSync("/usr/bin/which", [name], { encoding: "utf8" }).trim();
 }
-function launch(id, labels, expires) {
+function launch(id, mode, rawArgs, expires) {
   const recipient =
     process.env.HANDOFF_RECIPIENT ||
     execFileSync("git", ["config", "user.name"], { encoding: "utf8" }).trim();
@@ -73,13 +93,17 @@ function launch(id, labels, expires) {
     recipient,
     cloud,
     notify,
-    ...labels,
+    mode,
+    ...rawArgs,
   ];
   execFileSync("systemd-run", args);
 }
-function serve(id, expires, recipient, cloud, notify, labels) {
+function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
   if (!valid(id) || !(expires > Date.now()))
     throw Error("Invalid or expired transfer.");
+  const items = parseItems(mode, rawArgs).map((i) =>
+    i.path ? { label: i.label, ...loadSource(i.path, mode) } : i,
+  );
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const stat = lstatSync(root);
   if (
@@ -100,6 +124,7 @@ function serve(id, expires, recipient, cloud, notify, labels) {
     if (stopping) return;
     stopping = true;
     local.close();
+    transfer.wipe();
     transfer.server.close();
     transfer.server.closeAllConnections();
     tunnel?.kill("SIGTERM");
@@ -107,25 +132,27 @@ function serve(id, expires, recipient, cloud, notify, labels) {
   }
   const transfer = createTransfer({
     dir,
-    mode: "receive",
-    items: labels.map((label) => ({ label })),
+    mode,
+    items,
     expires,
     recipient,
-    onSave(label, mode) {
-      execFile(
+    onSave(label) {
+      notifyUser(
         notify,
-        [
-          "--app-name=One-time transfer",
-          "--urgency=critical",
-          "--expire-time=0",
-          "Secret received",
-          label + " was saved on this computer.",
-        ],
-        { timeout: 3000 },
-        () => {},
+        titles[mode],
+        label +
+          (mode.startsWith("send")
+            ? " was collected."
+            : " was saved on this computer."),
       );
     },
     onEnd(reason) {
+      if (reason === "locked")
+        notifyUser(
+          notify,
+          "Transfer locked",
+          "Five wrong PINs. The link is now closed.",
+        );
       setTimeout(finish, 3500);
     },
   });
@@ -181,7 +208,8 @@ async function main([action, ...args]) {
       args[2],
       args[3],
       args[4],
-      args.slice(5),
+      args[5],
+      args.slice(6),
     );
   if (action === "start") {
     let expires = new Date().setHours(17, 0, 0, 0);
@@ -196,9 +224,12 @@ async function main([action, ...args]) {
       throw Error(
         "Expiry must be in the next 24 hours. Default is 17:00 local time today.",
       );
-    destinations(args);
+    const [mode, ...rawArgs] = args;
+    if (!MODES.includes(mode)) throw Error(usage);
+    for (const item of parseItems(mode, rawArgs))
+      if (item.path) loadSource(item.path, mode);
     const id = randomBytes(8).toString("hex");
-    launch(id, args, expires);
+    launch(id, mode, rawArgs, expires);
     console.error("Transfer ID " + id);
     for (let i = 0; i < 90; i++) {
       await wait(500);
