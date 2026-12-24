@@ -7,3 +7,9 @@
 !/transfer.mjs
 !/page.html
 !/transfer.test.mjs
+!/docs/
+!/docs/superpowers/
+!/docs/superpowers/specs/
+!/docs/superpowers/specs/*.md
+!/docs/superpowers/plans/
+!/docs/superpowers/plans/*.md
