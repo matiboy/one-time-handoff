@@ -14,10 +14,12 @@ import {
 } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   fsyncSync,
   openSync,
   linkSync,
-  lstatSync,
+  fstatSync,
+  readSync,
   unlinkSync,
   readFileSync,
   writeFileSync,
@@ -75,12 +77,33 @@ export function parseItems(mode, args) {
 
 export function loadSource(path, mode) {
   const cap = mode === "send-file" ? FILE_MAX : SECRET_MAX;
-  const st = lstatSync(path);
-  if (!st.isFile() || st.uid !== process.getuid())
-    throw Error("Not a regular file you own: " + path);
-  if (st.size < 1 || st.size > cap)
-    throw Error("File is empty or larger than " + cap + " bytes: " + path);
-  let data = readFileSync(path);
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (e) {
+    throw Error(
+      (e.code === "ELOOP" ? "Symlinks are not allowed: " : "Cannot open: ") +
+        path,
+    );
+  }
+  let data;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid())
+      throw Error("Not a regular file you own: " + path);
+    if (st.size < 1 || st.size > cap)
+      throw Error("File is empty or larger than " + cap + " bytes: " + path);
+    const buf = Buffer.alloc(cap + 1);
+    let n = 0,
+      r;
+    while (n < buf.length && (r = readSync(fd, buf, n, buf.length - n, null)) > 0)
+      n += r;
+    if (n < 1 || n > cap)
+      throw Error("File is empty or larger than " + cap + " bytes: " + path);
+    data = Buffer.from(buf.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
   if (mode === "send") {
     let text;
     try {
