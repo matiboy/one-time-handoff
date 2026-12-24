@@ -24,7 +24,8 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { isUtf8 } from "node:buffer";
+import { basename, join, resolve } from "node:path";
 
 const page = readFileSync(new URL("./page.html", import.meta.url), "utf8");
 const same = (a, b) =>
@@ -69,7 +70,7 @@ export function parseItems(mode, args) {
     const at = arg.indexOf("=");
     if (at < 0 || at === arg.length - 1)
       throw Error("Use Label=path for each item.");
-    return { label: arg.slice(0, at), path: arg.slice(at + 1) };
+    return { label: arg.slice(0, at), path: resolve(arg.slice(at + 1)) };
   });
   destinations(items.map((i) => i.label));
   return items;
@@ -86,37 +87,37 @@ export function loadSource(path, mode) {
         path,
     );
   }
-  let data;
+  let data,
+    buf;
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.uid !== process.getuid())
       throw Error("Not a regular file you own: " + path);
     if (st.size < 1 || st.size > cap)
       throw Error("File is empty or larger than " + cap + " bytes: " + path);
-    const buf = Buffer.alloc(cap + 1);
+    buf = Buffer.alloc(cap + 1);
     let n = 0,
       r;
     while (n < buf.length && (r = readSync(fd, buf, n, buf.length - n, null)) > 0)
       n += r;
     if (n < 1 || n > cap)
       throw Error("File is empty or larger than " + cap + " bytes: " + path);
-    data = Buffer.from(buf.subarray(0, n));
+    let end = n;
+    if (mode === "send") {
+      if (!isUtf8(buf.subarray(0, n)))
+        throw Error("Not valid UTF-8 text: " + path);
+      if (buf[end - 1] === 0x0a) {
+        end--;
+        if (end > 0 && buf[end - 1] === 0x0d) end--;
+      }
+      // Blank check on bytes: only ASCII whitespace.
+      if (!buf.subarray(0, end).some((c) => c !== 32 && (c < 9 || c > 13)))
+        throw Error("File is blank: " + path);
+    }
+    data = Buffer.from(buf.subarray(0, end));
   } finally {
+    buf?.fill(0);
     closeSync(fd);
-  }
-  if (mode === "send") {
-    let text;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(data);
-    } catch {
-      throw Error("Not valid UTF-8 text: " + path);
-    }
-    if (text.endsWith("\n")) {
-      text = text.slice(0, -1);
-      if (text.endsWith("\r")) text = text.slice(0, -1);
-    }
-    if (!text.trim()) throw Error("File is blank: " + path);
-    data = Buffer.from(text);
   }
   return { data, name: basename(path) };
 }
@@ -173,13 +174,13 @@ export function createTransfer({
     closed = slots.every((s) => s.saved);
     respond();
     try {
-      onSave(slot.label, mode);
+      onSave(slot.label, mode, slot.file);
     } finally {
       if (closed) onEnd("done");
     }
   };
   const server = createServer(
-    { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
+    { requestTimeout: mode === "receive-file" ? 60000 : 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
     async (req, res) => {
       const nonce = randomBytes(18).toString("base64");
       const reply = (code, body = "", type = "text/plain") => {
@@ -239,6 +240,9 @@ export function createTransfer({
         if (!send) {
           const match = slots.find((s) => !s.saved && same(data.pin, s.pin));
           if (!match) {
+            // A retry of a spent PIN (e.g. after a lost reply) is not a wrong guess.
+            if (slots.some((s) => s.saved && same(data.pin, s.pin)))
+              return reply(410, JSON.stringify({ used: true }), "application/json");
             if (++failures < 5) return reply(403);
             closed = true;
             reply(429);
@@ -363,7 +367,7 @@ export function createTransfer({
       }
     },
   );
-  server.setTimeout(15000, (s) => s.destroy());
+  server.setTimeout(mode === "receive-file" ? 60000 : 15000, (s) => s.destroy());
   return {
     server,
     snapshot,

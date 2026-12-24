@@ -7,7 +7,7 @@ Work from `~/code/one-time-handoff` as the regular user. The user wants short an
 1. Check `date -Is` and confirm the requested deadline. For end of business on the Bee use 17:00 Asia/Kuala_Lumpur that day. Never silently roll an expired deadline to tomorrow.
 2. Pick the mode: `receive` (1–5 labels, 4-digit PINs), `receive-file` (1 label), `send` (1–5 `Label=path`, 6-digit PINs) or `send-file` (1 `Label=path`). Use one quoted descriptive label per item. Choose distinct names that stay distinct when converted to lowercase hyphenated filenames. These are descriptions visible on the desktop, never actual credentials. Caps: 16 KiB per secret, 1 MiB per file.
 3. Check `git config user.name` or set `HANDOFF_RECIPIENT` to the intended display name. Check desktop availability with `busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation`. A headless machine may receive files without displaying alerts.
-4. Start one page for the whole batch. The command prints the local ID, mode, URL, PINs and deadline in Unix milliseconds, plus exact output paths for inbound modes. No root access or separate tunnel command is needed.
+4. Start one page for the whole batch. The command prints the local ID, mode, URL, PINs and deadline in Unix milliseconds, plus exact output paths for inbound modes. `receive-file` appends the sender's extension when it saves, so the printed path has no extension. Find the real file with `ls ~/.local/state/one-time-handoff/ID/`; the "File received" alert gives the full path. No root access or separate tunnel command is needed.
 
 ```sh
 cd ~/code/one-time-handoff

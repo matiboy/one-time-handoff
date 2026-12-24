@@ -21,14 +21,15 @@ async function setup(
   { mode = "receive", items = [{ label: "Example token" }], expires = Date.now() + 60000 } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "handoff-test-"));
-  const events = [];
+  const events = [],
+    saved = [];
   const flow = createTransfer({
     dir,
     mode,
     items,
     expires,
     recipient: "Test Recipient",
-    onSave: (label, mode) => events.push(label),
+    onSave: (label, mode, file) => (events.push(label), saved.push(file)),
     onEnd: (reason) => events.push(reason),
   });
   const { server, snapshot } = flow;
@@ -50,7 +51,7 @@ async function setup(
   const unlock = (pin) => post("unlock", { pin });
   const unlock2 = (pin, pub) => post("unlock", { pin, pub });
   const send = (ticket, body) => post("send", body, { "X-Upload": ticket });
-  return { snapshot, url, slots, origin, post, unlock, unlock2, send, events, dir, flow };
+  return { snapshot, url, slots, origin, post, unlock, unlock2, send, events, saved, dir, flow };
 }
 
 // Exercise the browser's Web Crypto primitives against the real HTTP handler.
@@ -163,7 +164,7 @@ test("two PINs route independently, one winner for concurrent submissions, one n
   assert.equal((await results.find((r) => r.status === 201).json()).more, true);
   assert.deepEqual(events, [labels[0]]);
   assert.equal(snapshot().slots[0].pin, undefined);
-  assert.equal((await unlock(a.pin)).status, 403);
+  assert.equal((await unlock(a.pin)).status, 410);
   assert.equal(readFileSync(a.file, "utf8"), sample);
   assert.equal(statSync(a.file).mode & 0o777, 0o600);
   const second = await (await unlock(b.pin)).json();
@@ -205,6 +206,25 @@ test("an expired transfer rejects all requests", async (t) => {
   const { url, slots, unlock } = await setup(t, { items: [{ label: "Example" }], expires: Date.now() - 1 });
   assert.equal((await fetch(url)).status, 410);
   assert.equal((await unlock(slots[0].pin)).status, 410);
+});
+
+test("parseItems resolves relative paths to absolute", () => {
+  const [item] = parseItems("send-file", ["X=users.json"]);
+  assert.equal(item.path, join(process.cwd(), "users.json"));
+});
+
+test("a retried spent PIN gets 410 {used} and never locks the transfer", async (t) => {
+  const { slots: [a], unlock2, events } = await setup(t, { mode: "send", items: [
+    { label: "A", data: Buffer.from("aa"), name: "a" }, { label: "B", data: Buffer.from("bb"), name: "b" }] });
+  const { pub } = await browserKey();
+  assert.equal((await unlock2(a.pin, pub)).status, 200);
+  for (let i = 0; i < 6; i++) {
+    const r = await unlock2(a.pin, pub);
+    assert.equal(r.status, 410);
+    assert.deepEqual(await r.json(), { used: true });
+  }
+  assert.deepEqual(events, ["A"]);
+  assert.equal((await unlock2("000000", pub)).status, 403);
 });
 
 test("parseItems enforces mode shapes", () => {
@@ -286,7 +306,7 @@ test("concurrent outbound unlocks deliver once", async (t) => {
     { label: "A", data: Buffer.from("aa"), name: "a" }, { label: "B", data: Buffer.from("bb"), name: "b" }] });
   const { pub } = await browserKey();
   const rs = await Promise.all([unlock2(a.pin, pub), unlock2(a.pin, pub)]);
-  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 403]);
+  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 410]);
   assert.deepEqual(events, ["A"]);
 });
 
@@ -324,6 +344,13 @@ test("receive-file saves exact bytes up to 1 MiB with a sanitised extension", as
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(snapshot().slots[0].file, file);
   assert.deepEqual(events, [label, "done"]);
+});
+
+test("onSave receives the final path including the extension", async (t) => {
+  const { slots: [slot], unlock, send, saved } = await setup(t, { mode: "receive-file" });
+  const { key, ticket } = await (await unlock(slot.pin)).json();
+  await send(ticket, await pack(key, Uint8Array.of(1, 2), { ext: "pdf" }));
+  assert.deepEqual(saved, [slot.file + ".pdf"]);
 });
 
 test("receive-file ignores an invalid extension and accepts non-text bytes", async (t) => {

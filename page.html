@@ -349,16 +349,21 @@
           sentOut = true;
           const r = await post("unlock", payload);
           gotOk = r.ok;
-          if (!r.ok)
+          if (!r.ok) {
+            const used =
+              r.status === 410 && (await r.json().catch(() => null))?.used;
             return notice(
-              r.status === 429
-                ? "Too many wrong PINs. This transfer is now closed. Contact the recipient."
+              used
+                ? "This PIN has already been used."
+                : r.status === 429
+                ? "Too many wrong PINs. This transfer is now closed. Contact the " + (outbound ? "sender" : "recipient") + "."
                 : r.status === 403
                   ? "Check the PIN and try again."
                   : r.status === 410
                     ? "This transfer has ended."
                     : "Transfer unavailable.",
             );
+          }
           const data = await r.json();
           if (outbound) {
             const plain = await open(data, pair.privateKey);

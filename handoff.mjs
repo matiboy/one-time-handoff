@@ -136,14 +136,14 @@ function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
     items,
     expires,
     recipient,
-    onSave(label) {
+    onSave(label, _mode, file) {
       notifyUser(
         notify,
         titles[mode],
         label +
           (mode.startsWith("send")
             ? " was collected."
-            : " was saved on this computer."),
+            : " was saved to " + file + "."),
       );
     },
     onEnd(reason) {
@@ -152,6 +152,12 @@ function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
           notify,
           "Transfer locked",
           "Five wrong PINs. The link is now closed.",
+        );
+      if (reason === "error")
+        notifyUser(
+          notify,
+          "Transfer failed",
+          "The transfer stopped after an error. Start a new one.",
         );
       setTimeout(finish, 3500);
     },
@@ -226,10 +232,16 @@ async function main([action, ...args]) {
       );
     const [mode, ...rawArgs] = args;
     if (!MODES.includes(mode)) throw Error(usage);
-    for (const item of parseItems(mode, rawArgs))
-      if (item.path) loadSource(item.path, mode);
+    const parsed = parseItems(mode, rawArgs);
+    for (const item of parsed)
+      if (item.path) {
+        const { data } = loadSource(item.path, mode);
+        data.fill(0);
+      }
+    // Absolute paths: the transient unit runs in $HOME, not here.
+    const resolved = parsed.map((i) => (i.path ? i.label + "=" + i.path : i.label));
     const id = randomBytes(8).toString("hex");
-    launch(id, mode, rawArgs, expires);
+    launch(id, mode, resolved, expires);
     console.error("Transfer ID " + id);
     for (let i = 0; i < 90; i++) {
       await wait(500);
