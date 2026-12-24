@@ -226,6 +226,7 @@
         el("sendbtn").textContent = "Send file once";
         el("savedhead").textContent = "File delivered";
       }
+      const savedHead = el("savedhead").textContent;
       if (mode === "send-file") el("textbox").hidden = true;
       const post = (url, payload, extra = {}) =>
         fetch(url, {
@@ -260,9 +261,23 @@
         el("plain").hidden = true;
         el("show").textContent = "Show";
         el("again").hidden = true;
+        el("savedhead").textContent = savedHead;
         el("saved").hidden = el("upload").hidden = el("reveal").hidden = true;
         el("gate").hidden = false;
         el("code").focus();
+      }
+      function burned(msg) {
+        plainText = blob = blobName = null;
+        unlinkBlob();
+        el("plain").value = "";
+        el("plain").hidden = true;
+        el("again").hidden = true;
+        el("gate").hidden = el("reveal").hidden = el("upload").hidden = true;
+        el("savedhead").textContent = "PIN closed";
+        el("receipt").textContent = msg;
+        el("next").hidden = false;
+        el("saved").hidden = false;
+        notice("");
       }
       el("back").onclick = el("next").onclick = el("another").onclick = reset;
       async function open(data, priv) {
@@ -316,10 +331,13 @@
         const b = el("access").querySelector("button");
         if (b.disabled) return;
         b.disabled = true;
+        let sentOut = false,
+          gotOk = false;
         try {
           const pin = el("code").value;
           el("code").value = "";
-          let pair, payload = { pin };
+          let pair,
+            payload = { pin };
           if (outbound) {
             pair = await crypto.subtle.generateKey(
               { name: "ECDH", namedCurve: "P-256" },
@@ -328,7 +346,9 @@
             );
             payload.pub = await crypto.subtle.exportKey("jwk", pair.publicKey);
           }
+          sentOut = true;
           const r = await post("unlock", payload);
+          gotOk = r.ok;
           if (!r.ok)
             return notice(
               r.status === 429
@@ -341,27 +361,23 @@
             );
           const data = await r.json();
           if (outbound) {
-            let plain;
-            try {
-              plain = await open(data, pair.privateKey);
-            } catch {
-              return notice(
-                "This PIN is now closed but the value could not be decrypted. Ask the sender to start a new transfer.",
-              );
+            const plain = await open(data, pair.privateKey);
+            if (mode === "send")
+              plainText = new TextDecoder("utf-8", { fatal: true }).decode(plain);
+            else {
+              blob = new Blob([plain]);
+              blobName = data.name || "download";
+              download();
             }
             el("gate").hidden = true;
             el("reveal").hidden = false;
             el("rlabel").textContent = data.label;
             if (mode === "send") {
-              plainText = new TextDecoder().decode(plain);
               el("plain").value = plainText;
               el("rnote").textContent =
                 "From " + data.sender + ". This PIN is now closed — copy it now.";
               el("show").focus();
             } else {
-              blob = new Blob([plain]);
-              blobName = data.name || "download";
-              download();
               el("rnote").textContent =
                 "From " + data.sender + ". Downloaded " + blobName + ". This PIN is now closed.";
               el("again").hidden = false;
@@ -386,9 +402,16 @@
           el("upload").hidden = false;
           (isFile ? el("file") : el("value")).focus();
         } catch {
-          notice(
-            "Could not unlock this transfer. Check the link and your connection.",
-          );
+          if (outbound && sentOut)
+            burned(
+              gotOk
+                ? "This PIN is now closed, but the value could not be shown. Ask the sender to start a new transfer."
+                : "The connection failed after the PIN was sent, so it may now be closed. If it does not work again, contact the sender for a new link.",
+            );
+          else
+            notice(
+              "Could not unlock this transfer. Check the link and your connection.",
+            );
         } finally {
           b.disabled = false;
         }
@@ -418,7 +441,14 @@
           const f = input.files[0];
           if (!f || f.size < 1 || f.size > FILE_MAX)
             return notice("Choose a file between 1 byte and 1 MiB.");
-          bytes = new Uint8Array(await f.arrayBuffer());
+          b.disabled = true;
+          try {
+            bytes = new Uint8Array(await f.arrayBuffer());
+          } catch {
+            b.disabled = false;
+            return notice("Could not read that file.");
+          }
+          b.disabled = false;
           if (bytes.length < 1 || bytes.length > FILE_MAX)
             return notice("Choose a file between 1 byte and 1 MiB.");
           const dot = f.name.lastIndexOf(".");
