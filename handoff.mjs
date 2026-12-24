@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readSync,
   realpathSync,
   rmdirSync,
   unlinkSync,
@@ -17,7 +18,15 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createServer, connect, Socket } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
-import { MODES, createTransfer, loadSource, outboxName, parseItems, shredFile } from "./transfer.mjs";
+import {
+  MODES,
+  createTransfer,
+  destinations,
+  loadSource,
+  outboxName,
+  parseItems,
+  shredFile,
+} from "./transfer.mjs";
 
 process.umask(0o077);
 const root = join(homedir(), ".local/state/one-time-handoff");
@@ -38,35 +47,58 @@ const titles = {
   send: "Secret collected",
   "send-file": "File downloaded",
 };
-const LABEL = /^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}$/;
-const SAVED_NAME = /^[a-z0-9][a-z0-9-]*(\.[a-z0-9]{1,10})?$/;
 // Paths are passed to systemd as unit properties: keep them free of separators and specifiers.
 const SAFE_PATH = /^\/[A-Za-z0-9._\/+@-]+$/;
 
-// Map one event line from the sandboxed server to a fixed notification, or null to ignore it.
-export function eventNotice(line, { mode, dir }) {
-  if (Buffer.byteLength(line) > LINE_MAX) return null;
-  let e;
-  try {
-    e = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (!e || typeof e !== "object") return null;
-  const label = typeof e.label === "string" && LABEL.test(e.label) ? e.label : null;
+// Turns event lines from the sandboxed server into notices, for one transfer. The server is
+// untrusted: only the given labels, each once, and locked/error once each, so at most
+// labels + 2 notices ever. A saved path must be the label's own file and a plain file we own.
+export function noticeFilter({ mode, dir, labels }) {
+  const slugs = destinations(labels);
   const out = mode.startsWith("send");
-  if (e.event === "saved" && !out && label && typeof e.path === "string") {
-    if (!e.path.startsWith(dir + "/") || !SAVED_NAME.test(e.path.slice(dir.length + 1)))
+  const seen = new Set();
+  let left = labels.length + 2;
+  const once = (key, notice) => {
+    if (seen.has(key) || left <= 0) return null;
+    seen.add(key);
+    left--;
+    return notice;
+  };
+  return (line) => {
+    if (Buffer.byteLength(line) > LINE_MAX) return null;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
       return null;
-    return [titles[mode], label + " was saved to " + e.path + "."];
+    }
+    if (!e || typeof e !== "object") return null;
+    const i = typeof e.label === "string" ? labels.indexOf(e.label) : -1;
+    if (e.event === "saved" && !out && i >= 0 && typeof e.path === "string") {
+      const file = join(dir, slugs[i]);
+      const ext = mode === "receive-file" ? /^\.[a-z0-9]{1,10}$/ : /^$/;
+      if (!e.path.startsWith(file) || !ext.test(e.path.slice(file.length))) return null;
+      return once("label:" + e.label, plainFile(e.path)
+        ? [titles[mode], e.label + " was saved to " + e.path + "."]
+        : ["Check received file", e.label + " arrived, but the saved file is not a plain file you own. Do not open it."]);
+    }
+    if (e.event === "collected" && out && i >= 0)
+      return once("label:" + e.label, [titles[mode], e.label + " was collected."]);
+    if (e.event === "locked")
+      return once("locked", ["Transfer locked", "Five wrong PINs. The link is now closed."]);
+    if (e.event === "error")
+      return once("error", ["Transfer failed", "The transfer stopped after an error. Start a new one."]);
+    return null;
+  };
+}
+// A regular file owned by this user with one link: not a symlink, FIFO or hard link planted by the server.
+function plainFile(path) {
+  try {
+    const st = lstatSync(path);
+    return st.isFile() && st.uid === process.getuid() && st.nlink === 1;
+  } catch {
+    return false;
   }
-  if (e.event === "collected" && out && label)
-    return [titles[mode], label + " was collected."];
-  if (e.event === "locked")
-    return ["Transfer locked", "Five wrong PINs. The link is now closed."];
-  if (e.event === "error")
-    return ["Transfer failed", "The transfer stopped after an error. Start a new one."];
-  return null;
 }
 
 // Hand one event to the notifier. Never blocks: with no reader or a full pipe it is dropped.
@@ -89,6 +121,62 @@ export function emitEvent(path, event) {
   }
 }
 
+// One live transfer per outbox folder: DIR/outbox-NAME.lock holds the owning ID. A lock whose
+// unit is no longer running is stale and replaced. A fresh one covers a start still launching.
+const LOCK_FRESH_MS = 30000;
+const lockPath = (dir, name) => join(dir, "outbox-" + outboxName(name) + ".lock");
+function lockOwner(path) {
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    const buf = Buffer.alloc(16);
+    const id = buf.toString("utf8", 0, st.isFile() ? readSync(fd, buf, 0, 16, 0) : 0);
+    return { id: valid(id) ? id : null, fresh: Date.now() - st.mtimeMs < LOCK_FRESH_MS };
+  } catch (e) {
+    return e.code === "ENOENT" ? undefined : { id: null, fresh: false };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+export function acquireOutboxLock(dir, name, id, isActive) {
+  const path = lockPath(dir, name);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = openSync(
+        path,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        writeSync(fd, id);
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    const owner = lockOwner(path);
+    if (owner === undefined) continue; // Released meanwhile.
+    if (owner.id && (owner.fresh || isActive(owner.id)))
+      throw Error("Outbox " + name + " is in use by transfer " + owner.id + ".");
+    // Stale. Re-check just before removing, so a lock taken meanwhile is kept.
+    if (lockOwner(path)?.id === owner.id)
+      try {
+        unlinkSync(path);
+      } catch {}
+  }
+  throw Error("Outbox " + name + " is busy. Try again.");
+}
+export function releaseOutboxLock(dir, name, id) {
+  const path = lockPath(dir, name);
+  if (lockOwner(path)?.id === id)
+    try {
+      unlinkSync(path);
+    } catch {}
+}
+
 // The read-only install folder for a binary: the folder holding bin/, else its own folder.
 export function installDir(bin) {
   const dir = dirname(realpathSync(bin));
@@ -108,6 +196,7 @@ export function sandboxProperties({ transferDir, runtimeDir, repoDir, nodeDir, c
     "ProtectSystem=strict",
     "PrivateTmp=yes",
     "PrivateDevices=yes",
+    "PrivatePIDs=yes",
     "BindPaths=" + transferDir,
     "BindPaths=" + runtimeDir,
     "BindReadOnlyPaths=" + repoDir,
@@ -181,7 +270,7 @@ function removeRuntime(id) {
     rmdirSync(runDir(id));
   } catch {}
 }
-function launch(id, mode, rawArgs, expires, from) {
+function launch(id, mode, rawArgs, expires, from, labels) {
   const recipient =
     process.env.HANDOFF_RECIPIENT ||
     execFileSync("git", ["config", "user.name"], { encoding: "utf8" }).trim();
@@ -189,8 +278,6 @@ function launch(id, mode, rawArgs, expires, from) {
   const cloud = realpathSync(binary("cloudflared")),
     notify = binary("notify-send");
   const self = realpathSync(import.meta.filename);
-  mkdirSync(join(runtime, "handoff"), { mode: 0o700, recursive: true });
-  ownedDir(join(runtime, "handoff"), true);
   mkdirSync(runDir(id), { mode: 0o700 });
   execFileSync("mkfifo", ["-m", "600", "--", fifo(id)]);
   const sandbox = sandboxProperties({
@@ -246,18 +333,29 @@ function launch(id, mode, rawArgs, expires, from) {
       id,
       notify,
       mode,
-      ...(from ? [from] : []),
+      ...(from ? ["--from", from] : []),
+      ...labels, // Validated labels start with a letter or digit, so never look like options.
     ]);
   } catch (e) {
-    stop(id);
+    try {
+      stop(id);
+    } catch {} // Report the launch error, not the cleanup one.
     throw e;
   }
 }
 // Runs unsandboxed in handoff-ID-notify.service until the main unit stops.
-function notifier(id, notify, mode, from) {
+// Argv: ID NOTIFYBIN MODE [--from NAME] LABEL...
+function notifier(id, notify, mode, ...rest) {
   if (!valid(id) || !MODES.includes(mode)) throw Error("Invalid notifier.");
-  if (from !== undefined) outboxName(from);
-  const ctx = { mode, dir: join(root, id) };
+  let from;
+  if (rest[0] === "--from") {
+    from = outboxName(rest[1]);
+    rest = rest.slice(2);
+  }
+  const labels = rest;
+  if (mode.startsWith("send") !== (from !== undefined)) throw Error("Invalid notifier.");
+  if (mode.endsWith("-file") && labels.length !== 1) throw Error("Invalid notifier.");
+  const next = noticeFilter({ mode, dir: join(root, id), labels });
   // Read-write, so a writer always exists and the reader never sees EOF between events.
   const fd = openSync(
     fifo(id),
@@ -265,12 +363,24 @@ function notifier(id, notify, mode, from) {
   );
   if (!fstatSync(fd).isFIFO()) throw Error("Not a FIFO.");
   const stream = new Socket({ fd, readable: true, writable: false });
+  // One notify-send at a time. The filter caps the queue at labels + 2.
+  const queue = [];
   let buf = Buffer.alloc(0),
     skipping = false,
-    pending = 0,
+    busy = false,
     exiting = false;
-  const exitWhenIdle = () => {
-    if (exiting && pending === 0) process.exit(0);
+  const pump = () => {
+    if (busy) return;
+    const notice = queue.shift();
+    if (!notice) {
+      if (exiting) process.exit(0);
+      return;
+    }
+    busy = true;
+    notifyUser(notify, ...notice, () => {
+      busy = false;
+      pump();
+    });
   };
   stream.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
@@ -282,34 +392,28 @@ function notifier(id, notify, mode, from) {
         skipping = false; // The tail of an oversized line.
         continue;
       }
-      const notice = eventNotice(line.toString("utf8"), ctx);
-      if (notice) {
-        pending++;
-        notifyUser(notify, ...notice, () => {
-          pending--;
-          exitWhenIdle();
-        });
-      }
+      const notice = next(line.toString("utf8"));
+      if (notice) queue.push(notice);
     }
     if (buf.length > LINE_MAX) {
       buf = Buffer.alloc(0);
       skipping = true;
     }
+    pump();
   });
   function cleanup() {
     if (exiting) return;
     exiting = true;
     stream.destroy();
     removeRuntime(id);
-    // Inside the sandbox the outbox folder is a mount point, so the empty one is removed here.
-    if (from)
-      try {
-        rmdirSync(join(root, "outbox", from));
-      } catch {
-        // ENOTEMPTY: undelivered files stay. ENOENT: already gone.
-      }
-    exitWhenIdle();
-    setTimeout(() => process.exit(0), 3000).unref();
+    // Inside the sandbox the transfer folder is a mount point, so an empty one is removed here.
+    // ENOTEMPTY: undelivered or received files stay. ENOENT: already gone.
+    try {
+      rmdirSync(from ? join(root, "outbox", from) : join(root, id));
+    } catch {}
+    if (from) releaseOutboxLock(join(runtime, "handoff"), from, id);
+    pump();
+    setTimeout(() => process.exit(0), 3000 * (queue.length + 1)).unref();
   }
   stream.on("end", cleanup);
   stream.on("error", cleanup);
@@ -409,6 +513,11 @@ function serve(id, expires, recipient, cloud, mode, rawArgs) {
       });
   });
 }
+// Any state but inactive/failed means the unit may still be serving or shredding.
+function isLive(u) {
+  const r = spawnSync("systemctl", ["--user", "is-active", u], { encoding: "utf8" });
+  return !["inactive", "failed", ""].includes((r.stdout ?? "").trim());
+}
 function stop(id) {
   try {
     execFileSync("systemctl", ["--user", "stop", unit(id)]);
@@ -427,7 +536,7 @@ async function main([action, ...args]) {
       args[4],
       args.slice(5),
     );
-  if (action === "_notify") return notifier(args[0], args[1], args[2], args[3]);
+  if (action === "_notify") return notifier(...args);
   if (action === "start") {
     let expires = new Date().setHours(17, 0, 0, 0);
     if (args[0] === "--until") {
@@ -463,17 +572,33 @@ async function main([action, ...args]) {
         data.fill(0);
       }
     const id = randomBytes(8).toString("hex");
-    // The sandbox binds the transfer folder, so it must exist before the launch.
-    if (!from) mkdirSync(join(root, id), { mode: 0o700 });
-    // Pass the original Label=FILENAME items; serve re-maps them into the outbox.
-    try {
-      launch(id, mode, from ? ["--from", from, ...rawArgs] : rawArgs, expires, from);
-    } catch (e) {
+    const handoffRun = join(runtime, "handoff");
+    mkdirSync(handoffRun, { mode: 0o700, recursive: true });
+    ownedDir(handoffRun, true);
+    // Two live transfers must never serve (and shred) the same outbox folder.
+    if (from) acquireOutboxLock(handoffRun, from, id, (owner) => isLive(unit(owner)));
+    // Undo what start set up; the notifier does the same when a launched transfer stops.
+    const undo = () => {
       removeRuntime(id);
-      if (!from)
-        try {
-          rmdirSync(join(root, id));
-        } catch {}
+      try {
+        rmdirSync(join(root, id)); // Empty only; ENOENT for outbound.
+      } catch {}
+      if (from) releaseOutboxLock(handoffRun, from, id);
+    };
+    try {
+      // The sandbox binds the transfer folder, so it must exist before the launch.
+      if (!from) mkdirSync(join(root, id), { mode: 0o700 });
+      // Pass the original Label=FILENAME items; serve re-maps them into the outbox.
+      launch(
+        id,
+        mode,
+        from ? ["--from", from, ...rawArgs] : rawArgs,
+        expires,
+        from,
+        parsed.map((i) => i.label),
+      );
+    } catch (e) {
+      undo();
       throw e;
     }
     console.error("Transfer ID " + id);
@@ -488,6 +613,7 @@ async function main([action, ...args]) {
     try {
       stop(id);
     } catch {}
+    undo();
     throw Error("No tunnel URL. Check cloudflared and the user service.");
   }
   if (args.length !== 1 || !valid(args[0])) throw Error(usage);
