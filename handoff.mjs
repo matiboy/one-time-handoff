@@ -76,7 +76,7 @@ export function noticeFilter({ mode, dir, labels }) {
     const i = typeof e.label === "string" ? labels.indexOf(e.label) : -1;
     if (e.event === "saved" && !out && i >= 0 && typeof e.path === "string") {
       const file = join(dir, slugs[i]);
-      const ext = mode === "receive-file" ? /^\.[a-z0-9]{1,10}$/ : /^$/;
+      const ext = mode === "receive-file" ? /^(\.[a-z0-9]{1,10})?$/ : /^$/;
       if (!e.path.startsWith(file) || !ext.test(e.path.slice(file.length))) return null;
       return once("label:" + e.label, plainFile(e.path)
         ? [titles[mode], e.label + " was saved to " + e.path + "."]

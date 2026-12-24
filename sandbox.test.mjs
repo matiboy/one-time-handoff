@@ -108,6 +108,23 @@ test("M2: only known labels, each once; argv labels must be valid", () => {
   }
 });
 
+test("receive-file announces a file saved without an extension", () => {
+  const dir = mkdtempSync(join(tmpdir(), "handoff-notice-"));
+  try {
+    writeFileSync(join(dir, "fixture"), "x", { mode: 0o600 });
+    writeFileSync(join(dir, "other"), "x", { mode: 0o600 });
+    const next = noticeFilter({ mode: "receive-file", dir, labels: ["Fixture"] });
+    // Another label's file is still refused.
+    assert.equal(next(JSON.stringify({ event: "saved", label: "Fixture", path: join(dir, "other") })), null);
+    assert.deepEqual(next(JSON.stringify({ event: "saved", label: "Fixture", path: join(dir, "fixture") })), [
+      "File received",
+      "Fixture was saved to " + join(dir, "fixture") + ".",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("M1: at most labels + 2 notices, locked and error once each", () => {
   const next = noticeFilter({ mode: "send", labels: ["Alpha"] });
   const lines = [];
