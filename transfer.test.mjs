@@ -10,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { linkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -253,6 +254,27 @@ test("parseItems maps items into the outbox and refuses escapes", () => {
   assert.throws(() => parseItems("send-file", ["A=x"]));
   assert.throws(() => parseItems("receive", ["A"], { from: "x", root: "/r" }));
   assert.throws(() => parseItems("receive-file", ["A"], { from: "x", root: "/r" }));
+});
+
+test("outbox filenames are a strict whitelist", () => {
+  const o = { from: "box", root: "/r" };
+  for (const bad of ["..", "...", "-x", "a b", "a".repeat(101)])
+    assert.throws(() => parseItems("send", ["L=" + bad], o), bad);
+  for (const good of ["users.json", "a_b-1.txt", "a".repeat(100)])
+    assert.equal(parseItems("send", ["L=" + good], o)[0].path, "/r/outbox/box/" + good);
+});
+
+test("two items cannot share a file", () => {
+  assert.throws(() => parseItems("send", ["A=x.txt", "B=x.txt"], { from: "box", root: "/r" }));
+});
+
+test("shredFile refuses a hard-linked source and leaves it intact", (t) => {
+  const p = tmpFile(t, "keepme");
+  const l = p + ".hard";
+  linkSync(p, l);
+  assert.throws(() => shredFile(p), /hard-linked/);
+  assert.equal(readFileSync(p, "utf8"), "keepme");
+  assert.equal(readFileSync(l, "utf8"), "keepme");
 });
 
 test("shredFile removes the file and refuses a symlink", (t) => {

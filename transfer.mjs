@@ -69,12 +69,7 @@ export function outboxName(name) {
 }
 
 function outboxFile(name) {
-  if (
-    name.length > 255 ||
-    name.startsWith(".") ||
-    /[/\\\0]/.test(name) ||
-    /[\x00-\x1f]/.test(name)
-  )
+  if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/.test(name))
     throw Error("Use a bare file name inside the outbox folder.");
   return name;
 }
@@ -98,13 +93,18 @@ export function parseItems(mode, args, { from, root } = {}) {
     };
   });
   destinations(items.map((i) => i.label));
+  if (outbound(mode) && new Set(items.map((i) => i.path)).size !== items.length)
+    throw Error("Each item needs a different file.");
   return items;
 }
 
 export function shredFile(path) {
-  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
-    let left = fstatSync(fd).size;
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1)
+      throw Error("Refusing to shred a non-regular or hard-linked file.");
+    let left = st.size;
     while (left > 0) {
       const chunk = randomBytes(Math.min(left, 65536));
       let off = 0;

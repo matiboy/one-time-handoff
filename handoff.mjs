@@ -133,8 +133,12 @@ function serve(id, expires, recipient, cloud, notify, mode, rawArgs) {
     if (from)
       try {
         rmdirSync(join(root, "outbox", from));
-      } catch {
-        // ENOTEMPTY (undelivered files) and ENOENT are expected; never block shutdown.
+      } catch (e) {
+        if (e.code === "ENOTEMPTY" || e.code === "ENOENT") {
+          // Expected: undelivered files remain, or the folder is already gone.
+        } else {
+          // Unexpected, but shutdown must continue, so ignore it too.
+        }
       }
     transfer.server.close();
     transfer.server.closeAllConnections();
