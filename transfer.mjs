@@ -79,7 +79,7 @@ export function loadSource(path, mode) {
   const cap = mode === "send-file" ? FILE_MAX : SECRET_MAX;
   let fd;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (e) {
     throw Error(
       (e.code === "ELOOP" ? "Symlinks are not allowed: " : "Cannot open: ") +

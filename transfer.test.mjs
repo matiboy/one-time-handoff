@@ -10,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -403,4 +404,12 @@ test("loadSource rejects blank, symlink, missing, empty, directory and oversize"
   assert.throws(() => loadSource(tmpFile(t, Buffer.alloc(SECRET_MAX + 1, 97)), "send"));
   assert.equal(loadSource(tmpFile(t, Buffer.alloc(SECRET_MAX, 97)), "send").data.length, SECRET_MAX);
   assert.throws(() => loadSource(tmpFile(t, Buffer.alloc(FILE_MAX + 1, 97)), "send-file"));
+});
+
+test("loadSource rejects a FIFO without blocking", (t) => {
+  const d = mkdtempSync(join(tmpdir(), "handoff-fifo-"));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const p = join(d, "pipe");
+  execFileSync("mkfifo", [p]);
+  assert.throws(() => loadSource(p, "send"), /Not a regular file/);
 });
